@@ -6207,6 +6207,8 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
                 return self._send_json(payload)
 
         if path == "/api/douyin/conversations":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
             exporter_dir = _dy.get_douyin_exporter_dir()
             conv_file = exporter_dir / "data" / "conversations_list.json"
             if not conv_file.exists():
@@ -6218,6 +6220,8 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": str(e), "items": []})
 
         if path == "/api/douyin/sync-status":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
             exporter_profile = _dy.get_douyin_exporter_dir() / "data" / "browser_profile"
             has_profile = exporter_profile.exists() and any(exporter_profile.iterdir())
             return self._send_json({"ok": True, "has_profile": has_profile, **_DOUYIN_SYNC_STATE})
