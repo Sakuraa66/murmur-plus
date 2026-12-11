@@ -7,7 +7,13 @@ import type { Friend, FriendStats, HomeSummary, Moment } from './types';
 // treats `localhost` as a "local network" hostname that requires the (new in macOS
 // Sequoia) Local Network privacy permission, while a direct IP loopback is exempt.
 // Fixes "Could not connect to the server" / "Load failed" in production .app builds.
-export const API_BASE = (import.meta.env?.VITE_ETCLI_URL as string) || 'http://127.0.0.1:9100';
+export const API_BASE =
+  (import.meta.env?.VITE_ETCLI_URL as string) ||
+  (typeof window !== 'undefined' &&
+   /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(window.location.origin) &&
+   window.location.port !== '5173'
+    ? window.location.origin
+    : 'http://127.0.0.1:9101');
 
 /** Error thrown for non-2xx responses (and unreachable backend). `message`
  * keeps the historical `API <path>: <status> <body>` shape so existing
@@ -285,6 +291,7 @@ export interface ChatPageMessage {
   text: string;
   /** image / video only; url is a backend path (see mediaUrl), null when the file isn't on this computer. */
   media: { kind: 'image' | 'video'; url: string | null } | null;
+  source?: 'wechat' | 'douyin';
 }
 
 export interface ChatPageInfo {
@@ -293,6 +300,8 @@ export interface ChatPageInfo {
   is_group: boolean;
   platform: 'wechat' | 'qq';
   count: number;
+  wechat_count?: number;
+  douyin_count?: number;
   first_ts: number | null;
   last_ts: number | null;
 }
@@ -314,6 +323,7 @@ export interface ChatPageParams {
   /** unix seconds or YYYY-MM-DD (China time) */
   at?: string | number;
   limit?: number;
+  source?: 'all' | 'wechat' | 'douyin';
 }
 
 export async function getChatPage(chat: string, p: ChatPageParams = {}): Promise<ChatPageResponse> {
@@ -323,6 +333,7 @@ export async function getChatPage(chat: string, p: ChatPageParams = {}): Promise
   if (p.around) params.set('around', p.around);
   if (p.at !== undefined && p.at !== '') params.set('at', String(p.at));
   if (p.limit) params.set('limit', String(p.limit));
+  if (p.source && p.source !== 'all') params.set('source', p.source);
   return j(`/api/chat/messages?${params}`);
 }
 
@@ -1076,6 +1087,45 @@ export interface AnnualReportMonthlyWinner {
   month_total: number;
 }
 
+export interface AnnualPlatformTopFriend {
+  wxid: string;
+  name: string;
+  count: number;
+  self: number;
+  other: number;
+  videos?: number;
+  tier?: string;
+}
+
+export interface AnnualWeChatSummary {
+  total_msgs: number;
+  private_msgs: number;
+  group_msgs: number;
+  self_msgs: number;
+  other_msgs: number;
+  friends_count: number;
+  active_days: number;
+  first_date: string | null;
+  last_date: string | null;
+  monthly_totals?: number[];
+  top_friends: AnnualPlatformTopFriend[];
+}
+
+export interface AnnualDouyinSummary {
+  friends_count: number;
+  total_msgs: number;
+  self_msgs: number;
+  other_msgs: number;
+  total_videos: number;
+  active_days: number;
+  first_date: string | null;
+  last_date: string | null;
+  monthly_totals?: number[];
+  top_friends: AnnualPlatformTopFriend[];
+  top_topics: { topic: string; count: number }[];
+  top_hashtags: { tag: string; count: number }[];
+}
+
 export interface AnnualReport {
   year: number;
   total_messages: number;
@@ -1085,6 +1135,8 @@ export interface AnnualReport {
   last_message_date?: string | null;
   monthly_totals?: number[];                  // length 12
   top_friends?: AnnualReportTopFriend[];
+  wechat_summary?: AnnualWeChatSummary | null;
+  douyin_summary?: AnnualDouyinSummary | null;
   monthly_winners?: AnnualReportMonthlyWinner[];
   peak_day?: {
     date: string;
@@ -1129,6 +1181,32 @@ export interface AnnualReport {
     second_half: number;
     drop_pct: number;
   } | null;
+}
+
+export interface HiddenFriend {
+  wxid: string;
+  name: string;
+  hidden_at: number;
+}
+
+export async function getHiddenFriends(): Promise<{ hidden: HiddenFriend[] }> {
+  return j('/api/friends/hidden');
+}
+
+export async function hideFriend(wxid: string, name?: string): Promise<{ ok: boolean; hidden: HiddenFriend[] }> {
+  return j('/api/friends/hide', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wxid, name: name ?? '' }),
+  });
+}
+
+export async function unhideFriend(wxid: string): Promise<{ ok: boolean; hidden: HiddenFriend[] }> {
+  return j('/api/friends/unhide', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wxid }),
+  });
 }
 
 export async function getAnnualReport(year: number): Promise<AnnualReport> {

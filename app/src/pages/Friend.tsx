@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Avatar } from '../components/Avatar';
+import { FriendContextMenu, type FriendMenuTarget } from '../components/FriendContextMenu';
 import { MessageCard } from '../components/MessageCard';
 import { RingChart } from '../components/RingChart';
 import { Stamp } from '../components/Stamp';
@@ -164,7 +165,9 @@ function SignalsEvidenceCard({ friend }: { friend: Friend & { relationship_signa
   const sig = friend.relationship_signals;
   if (!sig) return null;
   const notes: string[] = sig.signature_notes || [];
+  const wxMsgCount = (friend as any).wechat_count ?? friend.count ?? 0;
   const numCells: Array<[string, any, string]> = [
+    ['微信私信', wxMsgCount, '条'],
     ['持续年', sig.longevity_years, '年'],
     ['线下证据', sig.offline_evidence?.count, '条'],
     ['脆弱表达', (sig.vulnerability?.self_disclose_count || 0) + (sig.vulnerability?.other_disclose_count || 0), '条'],
@@ -178,13 +181,32 @@ function SignalsEvidenceCard({ friend }: { friend: Friend & { relationship_signa
       ['朋友圈你赞他', sig.moments_out, '次'],
     );
   }
-  if (notes.length === 0 && numCells.every(([, v]) => !v)) return null;
+  const dy = sig.douyin;
+  const hasDouyin = !!(dy && (dy.total_msgs > 0 || dy.video_shares_total > 0));
+  const dyCells: Array<[string, any, string]> = hasDouyin ? [
+    ['抖音私信', dy.total_msgs, '条'],
+    ['互发视频', dy.video_shares_total, '个'],
+    ['你发 / 他发视频', `${dy.video_shares_self || 0}/${dy.video_shares_other || 0}`, ''],
+    ['周均互发视频', dy.videos_per_week, '个/周'],
+    ['最长连续火花', dy.max_streak_days || 0, '天'],
+    ['抖音最活跃', dy.busiest_hour_label || '—', ''],
+    ['抖音深夜占比', dy.late_night_pct ?? 0, '%'],
+    ['抖音我发占比', dy.self_pct ?? 0, '%'],
+  ] : [];
+  const dyTopics: Array<{ topic: string; count: number; pct: number }> = dy?.video_analysis?.topic_breakdown || [];
+  const dyTags: Array<{ tag: string; count: number }> = dy?.video_analysis?.top_hashtags || [];
+  const dyWords: Array<{ word: string; count: number }> = dy?.top_chat_words || [];
+  const dyNotes: string[] = dy?.content_notes || [];
+  if (notes.length === 0 && !hasDouyin && numCells.every(([, v]) => !v)) return null;
   return (
     <section className="friend-card friend-card--tight">
       <div className="et-eyebrow">离线证据 · 不靠 AI 也能看的硬信号</div>
       <h3 className="et-h2 friend-card__title">
         关系层级 {sig.tier || '—'} <small>· {maskText(sig.tier_label || '')}</small>
       </h3>
+      {hasDouyin && (
+        <div className="et-eyebrow" style={{ marginTop: 10, marginBottom: 6 }}>💬 微信板块</div>
+      )}
       <div className="friend-signals__grid">
         {numCells.map(([label, val, unit]) => (
           <div key={label} className="friend-signal">
@@ -195,6 +217,92 @@ function SignalsEvidenceCard({ friend }: { friend: Friend & { relationship_signa
           </div>
         ))}
       </div>
+      {hasDouyin && (
+        <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px dashed var(--border-subtle)' }}>
+          <div className="et-eyebrow" style={{ marginBottom: 8 }}>
+            🎵 抖音板块{dy.peer_name ? ` · ${maskText(dy.peer_name)}` : ''}{dy.has_spark ? ' · 🔥 有火花' : ''}
+          </div>
+          <div className="friend-signals__grid">
+            {dyCells.map(([label, val, unit]) => (
+              <div key={label} className="friend-signal">
+                <div className="et-eyebrow friend-signal__label">{label}</div>
+                <div className={cx('et-num friend-signal__value', !(val && val !== '0/0' && val !== '—') && 'is-zero')}>
+                  {val ?? 0}<span className="friend-signal__unit">{unit}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {dyTopics.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <div className="et-eyebrow" style={{ marginBottom: 6 }}>🎬 互发视频内容类型分布</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {dyTopics.map((t) => (
+                  <span key={t.topic} style={{
+                    padding: '4px 10px', borderRadius: 999, fontSize: 12,
+                    background: 'var(--surface-sunken)', color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }}>
+                    {t.topic} <b>{t.pct}%</b> <span style={{ color: 'var(--text-faint)', fontSize: 11 }}>({t.count})</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {dyTags.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <div className="et-eyebrow" style={{ marginBottom: 6 }}>🏷️ 分享视频热门话题</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {dyTags.slice(0, 8).map((t) => (
+                  <span key={t.tag} style={{
+                    padding: '3px 9px', borderRadius: 999, fontSize: 11.5,
+                    background: 'var(--accent-soft)', color: 'var(--accent-text)',
+                  }}>
+                    #{maskText(t.tag)} ({t.count})
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {dyWords.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <div className="et-eyebrow" style={{ marginBottom: 6 }}>💬 抖音聊天高频词</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {dyWords.slice(0, 8).map((w) => (
+                  <span key={w.word} style={{
+                    padding: '3px 9px', borderRadius: 8, fontSize: 11.5,
+                    background: 'var(--surface-sunken)', color: 'var(--text-primary)',
+                  }}>
+                    {maskText(w.word)} <span style={{ color: 'var(--text-faint)' }}>×{w.count}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {dyNotes.length > 0 && (
+            <ul className="friend-signals__notes" style={{ marginTop: 10 }}>
+              {dyNotes.map((n, idx) => <li key={idx}>{maskText(n)}</li>)}
+            </ul>
+          )}
+
+          {Array.isArray(dy.recent_videos) && dy.recent_videos.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <div className="et-eyebrow" style={{ marginBottom: 4 }}>📼 最近互发视频</div>
+              <ul className="friend-signals__notes">
+                {dy.recent_videos.slice(0, 6).map((v: any, idx: number) => (
+                  <li key={idx}>
+                    {v.date ? `[${v.date}] ` : ''}{v.from_self ? '你分享' : '对方分享'}：{maskText(v.title || '分享视频')}
+                    {v.author ? `（@${maskText(v.author)}）` : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
       {notes.length > 0 && (
         <ul className="friend-signals__notes">
           {notes.map((n, i) => <li key={i}>{maskText(n)}</li>)}
@@ -635,6 +743,7 @@ export function FriendPage({ friendId, onBack, onOpenFriend }: Props) {
   const [reportOpen, setReportOpen] = useState(false);
   const [analysisStream, setAnalysisStream] = useState<{ output: string; stage: string; elapsed: number } | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [ctxTarget, setCtxTarget] = useState<FriendMenuTarget | null>(null);
 
   // 完整对话 opens the chat page (#/chat/<id>); it used to be a side drawer.
   const openChat = () => { window.location.hash = `#/chat/${encodeURIComponent(friendId)}`; };
@@ -758,12 +867,26 @@ export function FriendPage({ friendId, onBack, onOpenFriend }: Props) {
 
   return (
     <div className="friend-page et-root">
-      <FriendChromeBar onBack={onBack} friend={friend} />
+      <div
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setCtxTarget({ wxid: friend.id, name: displayName(friend.id, friend.name), x: e.clientX, y: e.clientY });
+        }}
+      >
+        <FriendChromeBar onBack={onBack} friend={friend} />
+      </div>
       <FriendTabs tab={tab} setTab={(t) => (t === 'chat' ? openChat() : setTab(t))} />
       {tab === 'media' && <MediaGallery friend={friend} />}
       {tab === 'story' && (
       <div className="friend-body">
-        <PersonCard friend={friend} stats={stats} />
+        <div
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setCtxTarget({ wxid: friend.id, name: displayName(friend.id, friend.name), x: e.clientX, y: e.clientY });
+          }}
+        >
+          <PersonCard friend={friend} stats={stats} />
+        </div>
         {(analysisStream || analysisError) && (
           <AnalysisProgressCard stream={analysisStream} error={analysisError} />
         )}
@@ -833,6 +956,11 @@ export function FriendPage({ friendId, onBack, onOpenFriend }: Props) {
           onClose={() => setReportOpen(false)}
         />
       )}
+      <FriendContextMenu
+        target={ctxTarget}
+        onClose={() => setCtxTarget(null)}
+        onHidden={() => { onBack(); }}
+      />
     </div>
   );
 }

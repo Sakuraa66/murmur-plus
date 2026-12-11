@@ -593,26 +593,143 @@ class _ListSource:
         }
 
 
+# ---------------------------------------------------------------- Douyin bound chat source
+
+_DOUYIN_CHAT_CACHE: "OrderedDict[str, tuple]" = OrderedDict()  # wxid -> (stamp, _DouyinChatSource)
+_DOUYIN_CHAT_LOCK = threading.Lock()
+
+
+class _DouyinChatSource:
+    """In-memory sorted view of bound Douyin messages for one WeChat friend."""
+
+    def __init__(self, chat: str, display_name: str, msgs: list):
+        msgs.sort(key=lambda m: int(m.create_time))
+        self.chat = chat
+        self.display_name = display_name
+        self.msgs = msgs
+        self.keys = [(int(m.create_time), "douyin", i) for i, m in enumerate(msgs)]
+
+    def rows(self, key: Optional[tuple], direction: str, limit: int) -> tuple:
+        if not self.keys:
+            return [], False
+        if direction == "before":
+            hi = len(self.keys) if key is None else bisect.bisect_left(self.keys, key)
+            lo = max(0, hi - limit) if limit else hi
+            return list(range(lo, hi)), lo > 0
+        lo = bisect.bisect_right(self.keys, key) if key is not None else 0
+        hi = min(len(self.keys), lo + limit) if limit else lo
+        return list(range(lo, hi)), hi < len(self.keys)
+
+    def items(self, idxs: list) -> list:
+        out = []
+        for i in idxs:
+            m = self.msgs[i]
+            is_self = (m.sender_wxid == "self")
+            txt = str(m.text or "")
+            out.append({
+                "id": format_cursor(self.keys[i]),
+                "ts": int(m.create_time),
+                "time": _iso(int(m.create_time)),
+                "from": "我" if is_self else self.display_name,
+                "from_id": "self" if is_self else self.chat,
+                "type": "text",
+                "type_code": 1,
+                "text": txt,
+                "media": None,
+                "source": "douyin",
+            })
+        return out
+
+    def meta(self) -> dict:
+        return {
+            "count": len(self.msgs),
+            "first_ts": self.keys[0][0] if self.keys else None,
+            "last_ts": self.keys[-1][0] if self.keys else None,
+        }
+
+
+def _get_douyin_source(chat: str, display_name: str) -> Optional[_DouyinChatSource]:
+    if not chat or chat.endswith("@chatroom"):
+        return None
+    try:
+        cli_dir = str(Path(__file__).resolve().parent)
+        if cli_dir not in sys.path:
+            sys.path.insert(0, cli_dir)
+        import douyin_bridge as _dy
+
+        db_path = _dy.get_douyin_exporter_dir() / "data" / "chat.db"
+        map_path = _dy.MAPPING_PATH
+        stamp = (
+            db_path.stat().st_mtime_ns if db_path.exists() else 0,
+            map_path.stat().st_mtime_ns if map_path.exists() else 0,
+        )
+        with _DOUYIN_CHAT_LOCK:
+            hit = _DOUYIN_CHAT_CACHE.get(chat)
+            if hit is not None and hit[0] == stamp:
+                _DOUYIN_CHAT_CACHE.move_to_end(chat)
+                return hit[1]
+        dmsgs = _dy.get_douyin_messages_for_wxid(chat, display_name=display_name)
+        src = _DouyinChatSource(chat, display_name, dmsgs) if dmsgs else None
+        with _DOUYIN_CHAT_LOCK:
+            _DOUYIN_CHAT_CACHE[chat] = (stamp, src)
+            while len(_DOUYIN_CHAT_CACHE) > 24:
+                _DOUYIN_CHAT_CACHE.popitem(last=False)
+        return src
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------- entry point
 
 def chat_page(store, chat: str, *, before: Optional[str] = None, after: Optional[str] = None,
               around: Optional[str] = None, at: Optional[int] = None,
-              limit: int = DEFAULT_LIMIT, media_index_path: Optional[Path] = None) -> dict:
+              limit: int = DEFAULT_LIMIT, media_index_path: Optional[Path] = None,
+              source: str = "all") -> dict:
     """Build the /api/chat/messages payload. Raises CursorError on bad input."""
     given = [n for n, v in (("before", before), ("after", after), ("around", around), ("at", at))
              if v not in (None, "")]
     if len(given) > 1:
         raise CursorError("only one of before / after / around / at")
     limit = max(1, min(int(DEFAULT_LIMIT if limit is None else limit), MAX_LIMIT))
+    src_mode = (source or "all").strip().lower()
+    if src_mode not in ("all", "wechat", "douyin"):
+        src_mode = "all"
     echo = _is_echo(store)
     media_index = load_media_index(media_index_path) if echo else {}
     src = None if echo else _ListSource(store, chat)
+    try:
+        contact = store.contact(chat)
+        name = (contact.display() if contact else chat) or chat
+    except Exception:
+        name = chat
+    dy_src = _get_douyin_source(chat, name) if echo else None
 
     def page(key, direction, n):
         # n == 0 still runs (cheaply) so has_more stays accurate.
         if echo:
-            rows, more = _echo_rows(store, chat, key, direction, n)
-            return _echo_items(store, chat, rows, media_index), more
+            if src_mode == "douyin":
+                if dy_src is None:
+                    return [], False
+                dy_idxs, dy_more = dy_src.rows(key, direction, n)
+                return dy_src.items(dy_idxs), dy_more
+            rows, wx_more = _echo_rows(store, chat, key, direction, n)
+            wx_items = _echo_items(store, chat, rows, media_index)
+            if src_mode == "wechat" or dy_src is None:
+                return wx_items, wx_more
+            dy_idxs, dy_more = dy_src.rows(key, direction, n)
+            dy_items = dy_src.items(dy_idxs)
+            if not dy_items:
+                return wx_items, wx_more or dy_more
+            if not wx_items:
+                return dy_items, wx_more or dy_more
+            merged = wx_items + dy_items
+            merged.sort(key=lambda m: parse_cursor(m["id"]))
+            trimmed = len(merged) > n
+            if direction == "before":
+                merged = merged[max(0, len(merged) - n):] if n else []
+            else:
+                merged = merged[:n]
+            return merged, (wx_more or dy_more or trimmed)
         idxs, more = src.rows(key, direction, n)
         return src.items(idxs), more
 
@@ -666,12 +783,23 @@ def chat_page(store, chat: str, *, before: Optional[str] = None, after: Optional
             anchor = older[-1]["id"]
         payload["anchor"] = anchor
 
-    try:
-        contact = store.contact(chat)
-        name = contact.display() if contact else chat
-    except Exception:
-        name = chat
     meta = _echo_meta(store, chat) if echo else src.meta()
+    wx_count = int(meta.get("count") or 0)
+    meta["wechat_count"] = wx_count
+    if dy_src is not None:
+        dy_meta = dy_src.meta()
+        dy_count = int(dy_meta.get("count") or 0)
+        meta["douyin_count"] = dy_count
+        if src_mode == "douyin":
+            meta["count"] = dy_count
+            meta["first_ts"] = dy_meta.get("first_ts")
+            meta["last_ts"] = dy_meta.get("last_ts")
+        elif src_mode == "all":
+            meta["count"] = wx_count + dy_count
+            if dy_meta.get("first_ts") is not None:
+                meta["first_ts"] = dy_meta["first_ts"] if meta.get("first_ts") is None else min(meta["first_ts"], dy_meta["first_ts"])
+            if dy_meta.get("last_ts") is not None:
+                meta["last_ts"] = dy_meta["last_ts"] if meta.get("last_ts") is None else max(meta["last_ts"], dy_meta["last_ts"])
     payload["chat"] = {
         "id": chat,
         "name": name or chat,

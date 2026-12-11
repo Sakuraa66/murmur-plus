@@ -2,8 +2,8 @@
  * Built only from ui/ primitives and tokens; layout in ./Settings.css. */
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { getAgents, getDiagnose, getInfo, getLogTail, listReports, openFolder } from '../data/api';
-import type { Diagnose, InfoResponse, LocalAgent } from '../data/api';
+import { getAgents, getDiagnose, getHiddenFriends, getInfo, getLogTail, listReports, openFolder, unhideFriend } from '../data/api';
+import type { Diagnose, HiddenFriend, InfoResponse, LocalAgent } from '../data/api';
 import {
   Button, Callout, Card, CardHeader, Chip, SegmentedControl, Skeleton, ThemeSwitcher, buttonClass, copyText, useTheme,
 } from '../ui';
@@ -69,6 +69,7 @@ export function SettingsPage() {
       )}
       <AppearanceSection />
       <PrivacySection />
+      <HiddenFriendsSection />
       <AppLockSettings />
       <DataSection data={data} loading={loading} />
       <AgentsSection agents={data?.agents ?? null} loading={loading} />
@@ -237,6 +238,74 @@ function AgentsSection({ agents, loading }: { agents: LocalAgent[] | null; loadi
             </li>
           ))}
         </ul>
+      )}
+    </Card>
+  );
+}
+
+// ——— 已隐藏的好友 ———
+
+function HiddenFriendsSection() {
+  const [items, setItems] = useState<HiddenFriend[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    getHiddenFriends()
+      .then(r => setItems(r.hidden || []))
+      .catch(() => setItems([]))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const handleRestore = async (wxid: string) => {
+    setBusyId(wxid);
+    try {
+      const r = await unhideFriend(wxid);
+      setItems(r.hidden || []);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <Card padding="lg">
+      <CardHeader
+        title="已隐藏的好友"
+        description="被隐藏的人不会出现在首页、关系网和年度排名中；可在任意好友卡片或详情页标题上右键隐藏。"
+      />
+      {loading ? (
+        <Skeleton width={220} height={16} />
+      ) : items.length === 0 ? (
+        <div className="et-meta">当前没有隐藏的好友。</div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {items.map((it) => (
+            <div
+              key={it.wxid}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '8px 12px',
+                borderRadius: 8,
+                background: 'var(--surface-sunken)',
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 500, fontSize: 13.5 }}>{maskText(it.name || it.wxid)}</div>
+                <div className="et-meta" style={{ fontSize: 11.5 }}>{it.wxid}</div>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busyId === it.wxid}
+                onClick={() => void handleRestore(it.wxid)}
+              >
+                {busyId === it.wxid ? '恢复中…' : '恢复显示'}
+              </Button>
+            </div>
+          ))}
+        </div>
       )}
     </Card>
   );

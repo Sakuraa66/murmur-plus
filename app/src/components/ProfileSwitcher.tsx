@@ -24,7 +24,7 @@ import { IconChevronsUpDown, IconPlus } from '../ui/icons';
 /** Global signal so any ProfileSwitcher can ask the App-level state to open
  * the right onboarding dialog without prop drilling.
  * App.tsx listens for this and toggles setOnboarding / setQQOnboarding. */
-function requestOnboarding(platform: 'wechat' | 'qq') {
+function requestOnboarding(platform: 'wechat' | 'qq' | 'douyin') {
   window.dispatchEvent(new CustomEvent('murmur:requestOnboarding', { detail: { platform } }));
 }
 
@@ -373,7 +373,7 @@ function Popover({ profiles, activeId, onClose, anchorRef, placement }: {
         ) : (
           <div style={{ padding: '10px 14px' }}>
             <div className="et-eyebrow" style={{ marginBottom: 8, fontSize: 9 }}>选择平台</div>
-            <div style={{ display: 'grid', gridTemplateColumns: qqSupported ? '1fr 1fr' : '1fr', gap: 8 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: qqSupported ? '1fr 1fr 1fr' : '1fr 1fr', gap: 8 }}>
               <PlatformPickButton
                 glyph="💬" label="微信"
                 onClick={() => { onClose(); requestOnboarding('wechat'); }}
@@ -384,6 +384,10 @@ function Popover({ profiles, activeId, onClose, anchorRef, placement }: {
                   onClick={() => { onClose(); requestOnboarding('qq'); }}
                 />
               )}
+              <PlatformPickButton
+                glyph="🎵" label="抖音"
+                onClick={() => { onClose(); requestOnboarding('douyin'); }}
+              />
             </div>
             <button type="button" role="menuitem" onClick={() => setAdding(false)}
               style={{ all: 'unset', cursor: 'pointer', color: 'var(--text-faint)',

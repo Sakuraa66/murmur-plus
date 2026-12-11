@@ -13,6 +13,7 @@ import { TaskCenterProvider } from './components/extras/TaskCenter';
 import { BatchStatusPill, BatchTrackerProvider } from './components/extras/BatchTracker';
 import { PrivacyIdentityIndex } from './components/extras/PrivacyIdentityIndex';
 import { QQOnboardingDialog } from './pages/QQOnboardingDialog';
+import { DouyinOnboardingDialog } from './pages/DouyinOnboardingDialog';
 import { SettingsPage } from './pages/Settings';
 import { SearchPage } from './pages/Search';
 import { ChatPage } from './pages/Chat';
@@ -115,6 +116,7 @@ export default function App() {
   const { resolved: theme, toggle: toggleTheme } = useTheme();
   const [onboarding, setOnboarding] = useState(false);
   const [qqOnboarding, setQQOnboarding] = useState(false);
+  const [douyinOnboarding, setDouyinOnboarding] = useState(false);
   // Set when /api/info reports bootstrap=true with a non-null init_error.
   // OnboardingDialog renders a "stuck data" banner with this so users see
   // WHY they're back at onboarding instead of silently re-looping.
@@ -137,8 +139,9 @@ export default function App() {
   // onboarding via this event instead of prop-drilling a callback.
   useEffect(() => {
     const onReq = (e: Event) => {
-      const platform = (e as CustomEvent<{ platform: 'wechat' | 'qq' }>).detail?.platform;
-      if (platform === 'qq' && qqSupported) setQQOnboarding(true);
+      const platform = (e as CustomEvent<{ platform: 'wechat' | 'qq' | 'douyin' }>).detail?.platform;
+      if (platform === 'douyin') setDouyinOnboarding(true);
+      else if (platform === 'qq' && qqSupported) setQQOnboarding(true);
       else setOnboarding(true);
     };
     window.addEventListener('murmur:requestOnboarding', onReq);
@@ -316,6 +319,11 @@ export default function App() {
             onDone={() => { setQQOnboarding(false); /* dialog reloads the page itself */ }}
           />
         )}
+        <DouyinOnboardingDialog
+          open={douyinOnboarding}
+          onClose={() => setDouyinOnboarding(false)}
+          onDone={() => setDouyinOnboarding(false)}
+        />
       </BatchTrackerProvider>
     </TaskCenterProvider>
   );

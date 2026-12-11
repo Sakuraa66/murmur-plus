@@ -31,6 +31,14 @@ export interface GraphNode {
   name: string;
   is_self?: boolean;
   tier: string;             // self | A | B | C | D | E
+  base_tier?: string;
+  tier_label?: string;
+  days_since_last?: number;
+  recency_factor?: number;  // 0.25 ~ 1.0 (time decay visual dimming)
+  decayed?: boolean;
+  douyin_msgs?: number;
+  douyin_videos?: number;
+  douyin_videos_per_week?: number;
   cluster?: string | null;
   color?: string;
   size: number;
@@ -847,7 +855,10 @@ export function GraphView({
             moments_cross:{ stroke: EDGE_STROKE.moments_cross, width: 1.2, opMul: 0.55, dash: '6 3' },
           };
           const s = styleByType[e.type] || styleByType.co_group;
-          const baseOp = e.weight * s.opMul + 0.05;
+          const peerRecency = isSelfEdge
+            ? ((e.source === 'self' ? b.recency_factor : a.recency_factor) ?? 1)
+            : Math.min(a.recency_factor ?? 1, b.recency_factor ?? 1);
+          const baseOp = (e.weight * s.opMul + 0.05) * (0.25 + 0.75 * peerRecency);
           let op = isSelectedEdge ? 1 : (isHoverEdge ? 1 : (isHighlight ? Math.min(1, baseOp * 2.5) : baseOp));
           if (selected && !isHighlight && !isHoverEdge) op = baseOp * 0.18;
           const widthMul = isSelectedEdge ? 3.4 : (isHoverEdge ? 2.4 : (isHighlight ? 1.8 : 1));
@@ -926,13 +937,20 @@ export function GraphView({
           const isEdgeEndpoint = selectedEdgeEndpoints.has(n.id);
           const dim = !!selected && !isSel && !isNeighbor && !isEdgeEndpoint && !n.is_self;
           // [PATCH-3] spotlight 时非聚焦节点降到 0.18 + 去饱和
+          // Time-decay dimming: dormant friends visibly fade & desaturate unless selected/hovered
           const inSpot = isNodeInSpot(n.id);
           const spotDim = !!spotlight && !inSpot && !n.is_self;
-          const op = spotDim ? 0.18 : (dim ? 0.32 : 1);
+          const recency = n.is_self ? 1 : (n.recency_factor ?? 1);
+          const decayActive = !n.is_self && !isSel && !isHov && recency < 0.95;
+          const decayOp = decayActive ? Math.max(0.28, recency) : 1;
+          const op = spotDim ? 0.18 : (dim ? 0.32 * decayOp : decayOp);
+          const decayFilter = decayActive
+            ? `saturate(${Math.max(0.2, recency).toFixed(2)}) brightness(${Math.max(0.55, 0.45 + 0.55 * recency).toFixed(2)})`
+            : undefined;
           const color = n.color || TIER_COLORS[n.tier] || TIER_COLORS.D;
           return (
             <g key={n.id}
-               style={{ cursor: 'pointer', filter: spotDim ? 'saturate(0.3)' : undefined }}
+               style={{ cursor: 'pointer', filter: spotDim ? 'saturate(0.3)' : decayFilter }}
                onMouseEnter={() => setHover(n.id)}
                onMouseLeave={() => setHover(null)}
                onClick={(e) => { e.stopPropagation(); onSelect(n.id); }}
@@ -1102,9 +1120,20 @@ function NodeTooltip({ node }: { node: Projected }) {
     }}>
       <div style={{ fontWeight: 600, fontSize: 12.5 }}>{name}</div>
       <div style={{ opacity: 0.75, marginTop: 2 }}>
-        {node.is_self ? '是你' : `${node.tier} 级 · ${(node.private_msgs || 0).toLocaleString()} 条私聊`}
+        {node.is_self ? '是你' : `${node.tier} 级${node.decayed && node.base_tier ? `（曾 ${node.base_tier} 级）` : ''} · ${(node.private_msgs || 0).toLocaleString()} 条私聊`}
         {!node.is_self && node.group_msgs ? ` · ${node.group_msgs.toLocaleString()} 条群聊` : ''}
       </div>
+      {!node.is_self && typeof node.days_since_last === 'number' && node.days_since_last >= 90 && node.days_since_last < 9000 && (
+        <div style={{ opacity: 0.65, marginTop: 2 }}>
+          已 {node.days_since_last} 天未联系{node.decayed ? ' · 已自动降级变暗' : ' · 渐淡中'}
+        </div>
+      )}
+      {!node.is_self && ((node.douyin_msgs || 0) > 0 || (node.douyin_videos || 0) > 0) && (
+        <div style={{ opacity: 0.85, marginTop: 2 }}>
+          抖音：{(node.douyin_msgs || 0).toLocaleString()} 条私信 · 互发 {node.douyin_videos || 0} 个视频
+          {node.douyin_videos_per_week ? `（约 ${node.douyin_videos_per_week}/周）` : ''}
+        </div>
+      )}
     </div>
   );
 }

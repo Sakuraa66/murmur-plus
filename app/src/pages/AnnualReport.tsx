@@ -12,9 +12,11 @@ import { EmptyState, ErrorState, SegmentedControl, Skeleton, SkeletonText, cx } 
 import { IconCalendar } from '../ui/icons';
 import { Postmark } from '../components/Postmark';
 import { Ribbon } from '../components/Ribbon';
+import { FriendContextMenu, type FriendMenuTarget } from '../components/FriendContextMenu';
 import {
   errorCode, getAnnualReport, getAvailableReportYears,
   type AnnualReport, type AnnualReportTopFriend,
+  type AnnualWeChatSummary, type AnnualDouyinSummary,
 } from '../data/api';
 import { lookupError } from '../data/errorCatalog';
 import { displayName, maskText } from '../utils/privacy';
@@ -37,6 +39,7 @@ export function AnnualReportPage({ onOpenFriend }: Props) {
   const [error, setError] = useState<unknown>(null);
   // Bumped by the error screen's retry button.
   const [nonce, setNonce] = useState(0);
+  const [ctxTarget, setCtxTarget] = useState<FriendMenuTarget | null>(null);
 
   // Pull available years once (again after a failed first try)
   useEffect(() => {
@@ -107,7 +110,7 @@ export function AnnualReportPage({ onOpenFriend }: Props) {
       />
     );
   } else {
-    body = <Body data={data} onOpenFriend={onOpenFriend} />;
+    body = <Body data={data} onOpenFriend={onOpenFriend} onContextFriend={setCtxTarget} />;
   }
 
   return (
@@ -116,6 +119,12 @@ export function AnnualReportPage({ onOpenFriend }: Props) {
         <YearSwitcher years={years} pending={!error} value={year} onChange={setYear} />
       </PageHeader>
       {body}
+      <FriendContextMenu
+        target={ctxTarget}
+        onClose={() => setCtxTarget(null)}
+        onOpen={onOpenFriend}
+        onHidden={() => setNonce(n => n + 1)}
+      />
     </div>
   );
 }
@@ -173,12 +182,34 @@ function AnnualSkeleton({ year }: { year: number | null }) {
   );
 }
 
-function Body({ data, onOpenFriend }: { data: AnnualReport; onOpenFriend?: (wxid: string) => void }) {
+function Body({ data, onOpenFriend, onContextFriend }: {
+  data: AnnualReport;
+  onOpenFriend?: (wxid: string) => void;
+  onContextFriend: (t: FriendMenuTarget) => void;
+}) {
+  const hasWeChat = !!(data.wechat_summary && data.wechat_summary.total_msgs > 0);
+  const hasDouyin = !!(data.douyin_summary && data.douyin_summary.total_msgs > 0);
+
   return (
     <div className="annual-body">
+      {/* 1. 全平台年度总览（微信 + 抖音合并） */}
       <Hero data={data} />
+
+      {/* 2. 分平台年度总结板块（微信板块 + 抖音板块，有数据的年份自动展示） */}
+      {(hasWeChat || hasDouyin) && (
+        <div className={hasWeChat && hasDouyin ? 'annual-pair' : undefined}>
+          {hasWeChat && data.wechat_summary && (
+            <WeChatSectionCard wx={data.wechat_summary} year={data.year} onOpenFriend={onOpenFriend} onContextFriend={onContextFriend} />
+          )}
+          {hasDouyin && data.douyin_summary && (
+            <DouyinSectionCard dy={data.douyin_summary} year={data.year} onOpenFriend={onOpenFriend} onContextFriend={onContextFriend} />
+          )}
+        </div>
+      )}
+
+      {/* 3. 全平台年度详细榜单与节奏 */}
       {data.top_friends && data.top_friends.length > 0 && (
-        <TopFriendsCard friends={data.top_friends} totalMsgs={data.total_messages} onOpenFriend={onOpenFriend} />
+        <TopFriendsCard friends={data.top_friends} totalMsgs={data.total_messages} hasDouyin={hasDouyin} onOpenFriend={onOpenFriend} onContextFriend={onContextFriend} />
       )}
       <div className="annual-pair">
         {data.peak_day && <PeakDayCard pd={data.peak_day} />}
@@ -205,12 +236,16 @@ function Body({ data, onOpenFriend }: { data: AnnualReport; onOpenFriend?: (wxid
 
 // —— Hero ——
 function Hero({ data }: { data: AnnualReport }) {
+  const wx = data.wechat_summary;
+  const dy = data.douyin_summary;
   return (
     <section className="annual-hero et-paper-grain">
       <div className="annual-hero__postmark" aria-hidden="true">
-        <Postmark size={92} text1="MURMUR · YEAR" text2="本地年度档" date={String(data.year)} />
+        <Postmark size={92} text1="MURMUR · YEAR" text2="全平台年度档" date={String(data.year)} />
       </div>
-      <Ribbon color="var(--accent-solid)" tone="solid">{data.year} 年度总览</Ribbon>
+      <Ribbon color="var(--accent-solid)" tone="solid">
+        {data.year} 年度总览{wx && dy ? ' · 全平台汇总' : ''}
+      </Ribbon>
       <h2 className="annual-hero__title">
         与 <em className="et-num">{data.total_friends_active ?? 0}</em> 个朋友<br />
         共 <em className="et-num">{(data.total_messages ?? 0).toLocaleString()}</em> 条消息
@@ -219,18 +254,191 @@ function Hero({ data }: { data: AnnualReport }) {
         <span>跨度 <b>{data.first_message_date} → {data.last_message_date}</b></span>
         <span>活跃天数 <b>{data.active_days ?? 0}</b></span>
       </div>
+      {(wx || dy) && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
+          {wx && wx.total_msgs > 0 && (
+            <span style={{
+              padding: '4px 10px', borderRadius: 999, fontSize: 12,
+              background: 'rgba(16, 185, 129, 0.12)', color: 'var(--text-primary)',
+              border: '1px solid rgba(16, 185, 129, 0.25)',
+            }}>
+              💬 微信 <b>{wx.total_msgs.toLocaleString()}</b> 条（私信 {wx.private_msgs.toLocaleString()}）
+            </span>
+          )}
+          {dy && dy.total_msgs > 0 && (
+            <span style={{
+              padding: '4px 10px', borderRadius: 999, fontSize: 12,
+              background: 'var(--accent-soft)', color: 'var(--accent-text)',
+              border: '1px solid var(--border-subtle)',
+            }}>
+              🎵 抖音 <b>{dy.total_msgs.toLocaleString()}</b> 条 · <b>{dy.total_videos.toLocaleString()}</b> 互发视频
+            </span>
+          )}
+        </div>
+      )}
     </section>
   );
 }
 
+// —— 分平台板块：微信年度板块 ——
+function WeChatSectionCard({ wx, year, onOpenFriend, onContextFriend }: {
+  wx: AnnualWeChatSummary; year: number; onOpenFriend?: (wxid: string) => void;
+  onContextFriend: (t: FriendMenuTarget) => void;
+}) {
+  const max = wx.top_friends[0]?.count || 1;
+  return (
+    <Card eyebrow={`💬 微信板块 · ${year}`} title="微信年度总结">
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 6, alignItems: 'baseline' }}>
+        <div>
+          <span className="et-num" style={{ fontSize: 24, fontWeight: 700 }}>{wx.total_msgs.toLocaleString()}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>条总消息</span>
+        </div>
+        <div>
+          <span className="et-num" style={{ fontSize: 18, fontWeight: 600 }}>{wx.private_msgs.toLocaleString()}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>条私信</span>
+        </div>
+        <div>
+          <span className="et-num" style={{ fontSize: 18, fontWeight: 600 }}>{wx.friends_count}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>位好友</span>
+        </div>
+        <div>
+          <span className="et-num" style={{ fontSize: 18, fontWeight: 600 }}>{wx.active_days}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>天活跃</span>
+        </div>
+      </div>
+      <div className="et-meta" style={{ marginTop: 6 }}>
+        私信拆分：你发 <b>{wx.self_msgs.toLocaleString()}</b> / 对方 <b>{wx.other_msgs.toLocaleString()}</b>
+        {wx.group_msgs > 0 ? ` · 群聊 ${wx.group_msgs.toLocaleString()} 条` : ''}
+      </div>
+      {wx.top_friends.length > 0 && (
+        <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>微信年度最常聊</div>
+          {wx.top_friends.map((f, i) => {
+            const w = Math.max(6, Math.round((f.count / max) * 100));
+            return (
+              <button
+                key={f.wxid}
+                type="button"
+                className="annual-top__row"
+                style={{ padding: '6px 8px' }}
+                onClick={() => onOpenFriend?.(f.wxid)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onContextFriend({ wxid: f.wxid, name: displayName(f.wxid, f.name), x: e.clientX, y: e.clientY });
+                }}
+              >
+                <span className="et-num annual-top__rank">{String(i + 1).padStart(2, '0')}</span>
+                <span className="annual-top__main">
+                  <span className="annual-top__name">{displayName(f.wxid, f.name)}</span>
+                  <span className="annual-top__track">
+                    <span className="annual-top__fill" style={{ width: `${w}%` }} />
+                  </span>
+                </span>
+                <span>
+                  <span className="et-num annual-top__count">{f.count.toLocaleString()}</span>
+                  <span className="et-meta annual-top__split">你 {f.self} / 他 {f.other}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+// —— 分平台板块：抖音年度板块 ——
+function DouyinSectionCard({ dy, year, onOpenFriend, onContextFriend }: {
+  dy: AnnualDouyinSummary; year: number; onOpenFriend?: (wxid: string) => void;
+  onContextFriend: (t: FriendMenuTarget) => void;
+}) {
+  const max = dy.top_friends[0]?.count || 1;
+  return (
+    <Card eyebrow={`🎵 抖音板块 · ${year}`} title="抖音年度总结">
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 6, alignItems: 'baseline' }}>
+        <div>
+          <span className="et-num" style={{ fontSize: 24, fontWeight: 700 }}>{dy.total_msgs.toLocaleString()}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>条私信</span>
+        </div>
+        <div>
+          <span className="et-num" style={{ fontSize: 18, fontWeight: 600 }}>{dy.total_videos.toLocaleString()}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>个互发视频</span>
+        </div>
+        <div>
+          <span className="et-num" style={{ fontSize: 18, fontWeight: 600 }}>{dy.friends_count}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>位好友</span>
+        </div>
+        <div>
+          <span className="et-num" style={{ fontSize: 18, fontWeight: 600 }}>{dy.active_days}</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>天活跃</span>
+        </div>
+      </div>
+      <div className="et-meta" style={{ marginTop: 6 }}>
+        私信拆分：你发 <b>{dy.self_msgs.toLocaleString()}</b> / 对方 <b>{dy.other_msgs.toLocaleString()}</b>
+        {dy.first_date && dy.last_date ? ` · ${dy.first_date} → ${dy.last_date}` : ''}
+      </div>
+      {dy.top_friends.length > 0 && (
+        <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>抖音年度最常聊</div>
+          {dy.top_friends.map((f, i) => {
+            const w = Math.max(6, Math.round((f.count / max) * 100));
+            return (
+              <button
+                key={f.wxid}
+                type="button"
+                className="annual-top__row"
+                style={{ padding: '6px 8px' }}
+                onClick={() => onOpenFriend?.(f.wxid)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onContextFriend({ wxid: f.wxid, name: displayName(f.wxid, f.name), x: e.clientX, y: e.clientY });
+                }}
+              >
+                <span className="et-num annual-top__rank">{String(i + 1).padStart(2, '0')}</span>
+                <span className="annual-top__main">
+                  <span className="annual-top__name">{displayName(f.wxid, f.name)}</span>
+                  <span className="annual-top__track">
+                    <span className="annual-top__fill" style={{ width: `${w}%` }} />
+                  </span>
+                </span>
+                <span>
+                  <span className="et-num annual-top__count">{f.count.toLocaleString()}</span>
+                  <span className="et-meta annual-top__split">
+                    {f.videos ? `${f.videos} 视频 · ` : ''}你 {f.self} / 他 {f.other}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {(dy.top_topics.length > 0 || dy.top_hashtags.length > 0) && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 12 }}>
+          {dy.top_topics.map((t) => (
+            <span key={t.topic} style={{ padding: '3px 9px', borderRadius: 999, fontSize: 11.5, background: 'var(--surface-sunken)', border: '1px solid var(--border-subtle)' }}>
+              {t.topic} ({t.count})
+            </span>
+          ))}
+          {dy.top_hashtags.slice(0, 6).map((h) => (
+            <span key={h.tag} style={{ padding: '3px 9px', borderRadius: 999, fontSize: 11.5, background: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
+              #{h.tag}
+            </span>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 // —— Top friends podium ——
-function TopFriendsCard({ friends, totalMsgs, onOpenFriend }: {
-  friends: AnnualReportTopFriend[]; totalMsgs: number; onOpenFriend?: (id: string) => void;
+function TopFriendsCard({ friends, totalMsgs, hasDouyin, onOpenFriend, onContextFriend }: {
+  friends: AnnualReportTopFriend[]; totalMsgs: number; hasDouyin?: boolean; onOpenFriend?: (id: string) => void;
+  onContextFriend: (t: FriendMenuTarget) => void;
 }) {
   const top = friends.slice(0, 5);
   const max = top[0]?.count || 1;
   return (
-    <Card eyebrow="最常聊的人" title="今年的聊天 Top 5">
+    <Card eyebrow={hasDouyin ? '最常聊的人 · 全平台合并' : '最常聊的人'} title="今年的聊天 Top 5">
       <div className="annual-top">
         {top.map((f, i) => {
           const pct = Math.round((f.count / totalMsgs) * 100);
@@ -240,7 +448,11 @@ function TopFriendsCard({ friends, totalMsgs, onOpenFriend }: {
               key={f.wxid}
               type="button"
               className={cx('annual-top__row', i === 0 && 'is-first')}
-              onClick={() => onOpenFriend?.(f.wxid)}>
+              onClick={() => onOpenFriend?.(f.wxid)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onContextFriend({ wxid: f.wxid, name: displayName(f.wxid, f.name), x: e.clientX, y: e.clientY });
+              }}>
               <span className="et-num annual-top__rank">
                 {String(i + 1).padStart(2, '0')}
               </span>

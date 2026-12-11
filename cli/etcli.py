@@ -1034,7 +1034,7 @@ STOP_CHARS = set("的了是我你他她也都在就不和与这那一个有没�
 NON_TEXT = re.compile(r"\[[^\]]+\]")
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 APP_VERSION = "0.5.0"
-YEARBOOK_CACHE_VERSION = 6
+YEARBOOK_CACHE_VERSION = 7
 
 
 def _ts_to_dt(ts: int):
@@ -1424,7 +1424,9 @@ def _graph_cache_key(scope: str, min_private: int, recent_days: int,
     # though older v3 cache entries on disk are technically still loadable.
     # v5: entries carry the DB fingerprint ({"fp", "graph"}) so they expire
     # together with the raw summary they were assembled from.
-    return f"graph_v5:{scope}:{min_private}:{recent_days}:{top_n}:{show_clusters}"
+    # v6: unified tier (Profile == Graph), recency decay (dimming/downgrade),
+    # and optional Douyin chat + shared-video signals.
+    return f"graph_v6:{scope}:{min_private}:{recent_days}:{top_n}:{show_clusters}"
 
 
 def get_relationship_graph_cached(store: EchoStore, *,
@@ -1515,6 +1517,410 @@ def get_sns_signals_cached(store: EchoStore) -> dict:
     return sigs
 
 
+_TIER_ORDER = ["A", "B", "C", "D", "E"]
+_TIER_BASE_LABELS = {
+    "A": "灵魂朋友 / 深度互动",
+    "B": "常聊朋友",
+    "C": "一般联系",
+    "D": "弱联系",
+    "E": "已疏远 / 沉默",
+}
+
+
+_DOUYIN_SYNC_STATE: dict = {
+    "running": False,
+    "stage": "idle",       # idle | login | extract | import | done | error
+    "message": "",
+    "error": None,
+    "log_tail": [],
+    "started_at": 0,
+    "finished_at": 0,
+    "peer_count": 0,
+    "msg_count": 0,
+}
+
+
+_DOUYIN_SYNC_PROC: dict = {"proc": None}
+
+
+def _invalidate_douyin_caches() -> None:
+    """Clear both in-memory AND disk caches for graph, home, friend details, annual report & yearbook."""
+    _GRAPH_CACHE.clear()
+    _FRIEND_DETAIL_CACHE.clear()
+    _FRIENDS_LIST_CACHE.clear()
+    _ANNUAL_REPORT_CACHE.clear()
+    _HOME_CACHE["data"] = None
+    _HOME_CACHE["ts"] = 0
+    _HOME_SUMMARY_CACHE["data"] = None
+    _HOME_SUMMARY_CACHE["ts"] = 0
+    try:
+        cdir = _disk_cache_dir()
+        if cdir.exists():
+            for pat in ("graph_v6*", "friend_v2_*", "annual_report_v2_*", "annual_report_v3_*", "yearbook_*", "home_summary*"):
+                for fp in cdir.glob(pat):
+                    try:
+                        fp.unlink()
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+_HIDDEN_FRIENDS_FILE = Path.home() / ".murmur" / "hidden_friends.json"
+_HIDDEN_FRIENDS_CACHE: dict = {"mtime": -1, "items": [], "set": set()}
+
+
+def _load_hidden_friends_detail() -> list[dict]:
+    try:
+        if not _HIDDEN_FRIENDS_FILE.exists():
+            _HIDDEN_FRIENDS_CACHE.update({"mtime": 0, "items": [], "set": set()})
+            return []
+        mt = _HIDDEN_FRIENDS_FILE.stat().st_mtime_ns
+        if _HIDDEN_FRIENDS_CACHE["mtime"] == mt:
+            return list(_HIDDEN_FRIENDS_CACHE["items"])
+        raw = json.loads(_HIDDEN_FRIENDS_FILE.read_text(encoding="utf-8"))
+        items = raw.get("hidden", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        cleaned = []
+        seen = set()
+        for it in items:
+            if isinstance(it, str):
+                wx = it.strip()
+                if wx and wx not in seen:
+                    seen.add(wx)
+                    cleaned.append({"wxid": wx, "name": wx, "hidden_at": 0})
+            elif isinstance(it, dict):
+                wx = str(it.get("wxid") or "").strip()
+                if wx and wx not in seen:
+                    seen.add(wx)
+                    cleaned.append({
+                        "wxid": wx,
+                        "name": str(it.get("name") or wx),
+                        "hidden_at": int(it.get("hidden_at") or 0),
+                    })
+        _HIDDEN_FRIENDS_CACHE.update({"mtime": mt, "items": cleaned, "set": seen})
+        return list(cleaned)
+    except Exception:
+        return []
+
+
+def _load_hidden_friends() -> set[str]:
+    _load_hidden_friends_detail()
+    return set(_HIDDEN_FRIENDS_CACHE["set"])
+
+
+def _set_friend_hidden(wxid: str, hidden: bool, name: str = "") -> list[dict]:
+    wx = (wxid or "").strip()
+    if not wx:
+        return _load_hidden_friends_detail()
+    items = _load_hidden_friends_detail()
+    items = [it for it in items if it.get("wxid") != wx]
+    if hidden:
+        items.insert(0, {"wxid": wx, "name": (name or wx).strip(), "hidden_at": int(_time.time())})
+    _HIDDEN_FRIENDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _HIDDEN_FRIENDS_FILE.write_text(
+        json.dumps({"hidden": items}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    _HIDDEN_FRIENDS_CACHE["mtime"] = -1
+    _load_hidden_friends_detail()
+    _invalidate_douyin_caches()
+    return items
+
+
+def _cancel_douyin_auto_sync() -> None:
+    p = _DOUYIN_SYNC_PROC.get("proc")
+    if p is not None:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+        _DOUYIN_SYNC_PROC["proc"] = None
+    _DOUYIN_SYNC_STATE.update({
+        "running": False,
+        "stage": "idle",
+        "message": "已手动停止抓取任务。",
+        "error": None,
+        "finished_at": int(_time.time()),
+    })
+
+
+def _start_douyin_auto_sync(*, force_login: bool = False, mode: str = "extract", selected_names: list[str] | None = None) -> tuple[bool, str]:
+    """mode: 'discover' (list conversations only) or 'extract' (scrape selected or all)."""
+    if _DOUYIN_SYNC_STATE.get("running"):
+        return True, "抖音任务已在运行中"
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import douyin_bridge as _dy_exp
+    exporter_dir = _dy_exp.get_douyin_exporter_dir()
+    if not (exporter_dir / "extract.py").exists():
+        return False, f"未找到抖音采集器目录: {exporter_dir}"
+
+    _DOUYIN_SYNC_STATE.update({
+        "running": True,
+        "stage": "login",
+        "message": "正在准备抖音登录与会话读取..." if mode == "discover" else "正在准备抓取所选抖音聊天...",
+        "error": None,
+        "log_tail": [],
+        "started_at": int(_time.time()),
+        "finished_at": 0,
+    })
+
+    def _append_log(line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        tail = _DOUYIN_SYNC_STATE["log_tail"]
+        tail.append(line)
+        if len(tail) > 25:
+            del tail[:-25]
+
+    def _run_step(cmd: list[str], env: dict | None = None, timeout: int = 420) -> int:
+        run_env = dict(os.environ if env is None else env)
+        run_env["PYTHONUNBUFFERED"] = "1"
+        run_env["PYTHONIOENCODING"] = "utf-8"
+        log_file = exporter_dir / "data" / "live_step.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text("", encoding="utf-8")
+
+        creationflags = 0
+        startupinfo = None
+        if sys.platform.startswith("win"):
+            # Explicit SW_SHOWNORMAL + CREATE_NO_WINDOW for python itself, or CREATE_NEW_CONSOLE?
+            # Use STARTF_USESHOWWINDOW = SW_SHOWNORMAL (1) so Playwright's Edge opens visibly in foreground!
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 1  # SW_SHOWNORMAL
+            creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)
+
+        with open(log_file, "w", encoding="utf-8", errors="replace") as lf:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(exporter_dir),
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                env=run_env,
+                creationflags=creationflags,
+                startupinfo=startupinfo,
+            )
+            _DOUYIN_SYNC_PROC["proc"] = proc
+            pos = 0
+            deadline = _time.time() + timeout
+            while True:
+                rc = proc.poll()
+                try:
+                    with open(log_file, "r", encoding="utf-8", errors="replace") as rf:
+                        rf.seek(pos)
+                        chunk = rf.read()
+                        pos = rf.tell()
+                    if chunk:
+                        for line in chunk.splitlines():
+                            _append_log(line)
+                except Exception:
+                    pass
+                if rc is not None:
+                    break
+                if _time.time() > deadline:
+                    proc.terminate()
+                    rc = -1
+                    break
+                _time.sleep(0.4)
+        _DOUYIN_SYNC_PROC["proc"] = None
+        return rc
+
+    def _worker() -> None:
+        try:
+            py = sys.executable or "python"
+            profile_dir = exporter_dir / "data" / "browser_profile"
+            need_login = force_login or (not profile_dir.exists()) or (not any(profile_dir.iterdir()))
+            if need_login:
+                _DOUYIN_SYNC_STATE["stage"] = "login"
+                _DOUYIN_SYNC_STATE["message"] = "已弹出轻量抖音扫码窗口，请用手机抖音扫码登录（登录成功后窗口会自动关闭）..."
+                rc = _run_step([py, "login.py"], timeout=360)
+                if rc != 0:
+                    raise RuntimeError(f"抖音登录未完成（退出码 {rc}）")
+
+            env = dict(os.environ)
+            # Keep visible lightweight window (--disable-gpu) so Douyin rarely triggers
+            # headless risk-control, and if a slider captcha appears the user can solve it directly.
+            env["HEADLESS"] = "false"
+            env["SKIP_MEDIA_DOWNLOAD"] = "true"
+            env["FULL_HISTORY"] = "true"
+            env["PYTHONIOENCODING"] = "utf-8"
+
+            if mode == "discover":
+                _DOUYIN_SYNC_STATE["stage"] = "discover"
+                _DOUYIN_SYNC_STATE["message"] = "正在拉取全部抖音会话列表（一直拉到列表尽头，含 24/25 年老好友）..."
+                rc = _run_step([py, "extract.py", "--list-conversations"], env=env, timeout=900)
+                if rc == 2:
+                    _DOUYIN_SYNC_STATE["stage"] = "login"
+                    _DOUYIN_SYNC_STATE["message"] = "登录态已过期，请在新弹出的抖音窗口重新扫码登录..."
+                    if _run_step([py, "login.py"], timeout=360) != 0:
+                        raise RuntimeError("重新扫码登录未完成")
+                    _DOUYIN_SYNC_STATE["stage"] = "discover"
+                    _DOUYIN_SYNC_STATE["message"] = "重新登录成功！正在拉取全部抖音会话列表至尽头..."
+                    rc = _run_step([py, "extract.py", "--list-conversations"], env=env, timeout=900)
+                if rc != 0:
+                    raise RuntimeError(f"读取会话列表失败（退出码 {rc}）")
+                conv_file = exporter_dir / "data" / "conversations_list.json"
+                cnt = 0
+                if conv_file.exists():
+                    try:
+                        cnt = len(json.loads(conv_file.read_text(encoding="utf-8")).get("items") or [])
+                    except Exception:
+                        cnt = 0
+                _DOUYIN_SYNC_STATE.update({
+                    "running": False,
+                    "stage": "discovered",
+                    "message": f"已读取 {cnt} 个抖音会话！请在下方勾选你想抓取的人或群聊，再点击「抓取已勾选」。",
+                    "finished_at": int(_time.time()),
+                })
+                return
+
+            names_clean = [n.strip() for n in (selected_names or []) if n and n.strip()]
+            cmd = [py, "extract.py", "--incremental"]
+            if names_clean:
+                cmd += ["--filter", ",".join(names_clean)]
+                _DOUYIN_SYNC_STATE["message"] = f"正在后台仅抓取你勾选的 {len(names_clean)} 个抖音聊天（跳过陌生人）..."
+            else:
+                _DOUYIN_SYNC_STATE["message"] = "正在后台全量抓取抖音私信与互发视频（无需操作，请稍候）..."
+            _DOUYIN_SYNC_STATE["stage"] = "extract"
+
+            rc = _run_step(cmd, env=env, timeout=2400)
+            if rc == 2:
+                _DOUYIN_SYNC_STATE["stage"] = "login"
+                _DOUYIN_SYNC_STATE["message"] = "登录态已过期，请在新弹出的抖音窗口重新扫码登录..."
+                if _run_step([py, "login.py"], timeout=360) != 0:
+                    raise RuntimeError("重新扫码登录未完成")
+                _DOUYIN_SYNC_STATE["stage"] = "extract"
+                _DOUYIN_SYNC_STATE["message"] = "重新登录成功！正在继续拉取完整历史记录（含 24/25 年）..."
+                rc = _run_step(cmd, env=env, timeout=2400)
+            if rc != 0:
+                raise RuntimeError(f"自动抓取失败（退出码 {rc}），请查看日志详情")
+
+            _DOUYIN_SYNC_STATE["stage"] = "transcribe"
+            _DOUYIN_SYNC_STATE["message"] = "消息抓取完成！正在调用抖音接口批量把语音全部转为文字..."
+            try:
+                vt_cmd = [py, "extract.py", "--transcribe-voices"]
+                if names_clean:
+                    vt_cmd += ["--filter", ",".join(names_clean)]
+                _run_step(vt_cmd, env=env, timeout=1200)
+            except Exception as _vt_err:
+                _append_log(f"[voice] 语音转文字部分跳过: {_vt_err}")
+
+            _DOUYIN_SYNC_STATE["stage"] = "import"
+            _DOUYIN_SYNC_STATE["message"] = "语音转文字完成，正在解析火花、互发视频频率并同步到 Murmur..."
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
+            res = _dy.sync_from_chat_db(exporter_dir / "data" / "chat.db")
+            _invalidate_douyin_caches()
+            _DOUYIN_SYNC_STATE.update({
+                "running": False,
+                "stage": "done",
+                "message": f"抓取完成！共解析 {res.get('peer_count', 0)} 个抖音会话、{res.get('msg_count', 0)} 条消息。",
+                "peer_count": res.get("peer_count", 0),
+                "msg_count": res.get("msg_count", 0),
+                "finished_at": int(_time.time()),
+            })
+        except Exception as e:
+            _DOUYIN_SYNC_STATE.update({
+                "running": False,
+                "stage": "error",
+                "error": str(e),
+                "message": f"任务中断：{e}",
+                "finished_at": int(_time.time()),
+            })
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True, "任务已启动"
+
+
+def get_douyin_signals_map(contacts_map: dict[str, str] | None = None) -> dict:
+    """Load local Douyin chat + shared-video stats keyed by WeChat wxid (if configured)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import douyin_bridge as _dy
+        return _dy.get_douyin_signals_by_wxid(contacts_map)
+    except Exception:
+        return {}
+
+
+def compute_unified_tier(
+    *,
+    combined_score: float,
+    private_msgs: int,
+    moments_total: int = 0,
+    ngroups: int = 0,
+    days_since_last: int = 0,
+    douyin_score: float = 0.0,
+    is_group: bool = False,
+) -> dict:
+    """Single source of truth for relationship tier across 3D Graph AND Friend Detail.
+
+    Applies time-decay when days_since_last grows large:
+      - <= 30d  : recency_factor=1.00, drop=0
+      - 31-90d  : recency_factor=0.90, drop=0
+      - 91-180d : recency_factor=0.75, drop=0 (visually slightly faded)
+      - 181-365d: recency_factor=0.55, drop=1 (e.g. A -> B)
+      - 366-730d: recency_factor=0.38, drop=2 (e.g. A -> C)
+      - > 730d  : recency_factor=0.25, drop=3 (e.g. A -> D, deeply dimmed)
+    """
+    if is_group:
+        return {
+            "tier": "group",
+            "base_tier": "group",
+            "tier_label": "群聊",
+            "days_since_last": int(days_since_last),
+            "recency_factor": 1.0,
+            "decayed": False,
+        }
+
+    total_score = float(combined_score) + float(douyin_score)
+    if total_score >= 4000 or (private_msgs >= 1500 and moments_total >= 5):
+        base_tier = "A"
+    elif total_score >= 1500 or private_msgs >= 800 or ngroups >= 5:
+        base_tier = "B"
+    elif total_score >= 400 or private_msgs >= 100 or ngroups >= 2:
+        base_tier = "C"
+    elif total_score >= 50 or private_msgs > 0 or ngroups >= 1 or douyin_score > 0:
+        base_tier = "D"
+    else:
+        base_tier = "E"
+
+    d = max(0, int(days_since_last))
+    if d <= 30:
+        recency_factor, drop = 1.0, 0
+    elif d <= 90:
+        recency_factor, drop = 0.90, 0
+    elif d <= 180:
+        recency_factor, drop = 0.75, 0
+    elif d <= 365:
+        recency_factor, drop = 0.55, 1
+    elif d <= 730:
+        recency_factor, drop = 0.38, 2
+    else:
+        recency_factor, drop = 0.25, 3
+
+    base_idx = _TIER_ORDER.index(base_tier)
+    final_idx = min(len(_TIER_ORDER) - 1, base_idx + drop)
+    tier = _TIER_ORDER[final_idx]
+    decayed = tier != base_tier
+
+    if decayed:
+        tier_label = f"曾为 {base_tier} 级 · 已 {d} 天未联系，降至 {tier} 级"
+    elif recency_factor < 0.85:
+        tier_label = f"{_TIER_BASE_LABELS[tier]}（已 {d} 天未联系，渐淡）"
+    else:
+        tier_label = _TIER_BASE_LABELS[tier]
+
+    return {
+        "tier": tier,
+        "base_tier": base_tier,
+        "tier_label": tier_label,
+        "days_since_last": d,
+        "recency_factor": recency_factor,
+        "decayed": decayed,
+    }
+
+
 def relationship_signals(msgs: list, *, is_group: bool, me: str = "self",
                           sns_signals: dict | None = None) -> dict:
     """The non-volume signals that actually predict closeness."""
@@ -1580,30 +1986,17 @@ def relationship_signals(msgs: list, *, is_group: bool, me: str = "self",
     moments_back = sns.get("they_liked_you", 0) + sns.get("they_commented_you", 0)
     moments_out = sns.get("you_liked_them", 0) + sns.get("you_commented_them", 0)
 
-    # ---- Closeness tier (heuristic, conservative) ----
-    # A: 老朋友级 — 4+ years, ≥1 resurrection, mutual care, offline evidence
-    # B: 常聊朋友 — 2+ years OR strong recent activity + offline
-    # C: 有联系朋友 — has some activity but mostly transactional
-    # D: 弱联系 — long silent or one-sided
-    # E: 已疏远/工具型
-    if is_group:
-        tier = "group"
-        tier_label = "群聊"
-    else:
-        if (longevity_years >= 4 and len(resurrections) >= 1 and
-                offline_count >= 5 and (care_self_to_other + care_other_to_self) >= 3):
-            tier = "A"; tier_label = "老朋友级（多年线下持续互动）"
-        elif (longevity_years >= 2 and offline_count >= 3) or \
-             (last_30d >= 50 and offline_count >= 3 and (care_self_to_other + care_other_to_self) >= 1):
-            tier = "B"; tier_label = "常聊朋友（线下有交集）"
-        elif days_since_last < 90 and offline_count >= 1:
-            tier = "C"; tier_label = "有联系朋友"
-        elif days_since_last >= 365:
-            tier = "E"; tier_label = "已疏远"
-        elif days_since_last >= 90 and offline_count == 0:
-            tier = "D"; tier_label = "弱联系（线上为主）"
-        else:
-            tier = "C"; tier_label = "有联系朋友"
+    # ---- Closeness tier (unified with 3D Graph + recency decay) ----
+    _u = compute_unified_tier(
+        combined_score=len(msgs) + (moments_back + moments_out) * 30,
+        private_msgs=len(msgs),
+        moments_total=moments_back + moments_out,
+        ngroups=0,
+        days_since_last=int(days_since_last),
+        is_group=is_group,
+    )
+    tier = _u["tier"]
+    tier_label = _u["tier_label"]
 
     # ---- Signature pattern ----
     # Lead with HARD time-line and frequency signals (less noisy than keyword counts).
@@ -1963,6 +2356,28 @@ def format_report_markdown(a: dict) -> str:
             out.append("- **关键判据**:")
             for n in sig["signature_notes"]:
                 out.append(f"  - ✓ {n}")
+        out.append("")
+
+    # ===== DOUYIN SIGNALS (if bound to this WeChat friend) =====
+    try:
+        dy_for_rep = get_douyin_signals_map({a["wxid"]: name}).get(a["wxid"])
+    except Exception:
+        dy_for_rep = None
+    if dy_for_rep and (dy_for_rep.get("total_msgs", 0) > 0 or dy_for_rep.get("video_shares_total", 0) > 0):
+        out.append("## 抖音聊天与互发视频分析\n")
+        out.append(
+            f"- **抖音私信**: {dy_for_rep.get('total_msgs', 0):,} 条"
+            f"（你发 {dy_for_rep.get('self_msgs', 0):,} / 对方发 {dy_for_rep.get('other_msgs', 0):,}）"
+            f" · **最长连续火花**: {dy_for_rep.get('max_streak_days', 0)} 天"
+        )
+        for dn in (dy_for_rep.get("content_notes") or []):
+            out.append(f"- {dn}")
+        rv = dy_for_rep.get("recent_videos") or []
+        if rv:
+            out.append("- **最近互发视频样本**:")
+            for v in rv[:6]:
+                who = "你分享" if v.get("from_self") else "对方分享"
+                out.append(f"  - [{v.get('date','')}] {who}：{v.get('title','')}")
         out.append("")
 
     out.append("## 时间持续性（强信号 — 比消息量更能说明关系）\n")
@@ -3426,7 +3841,7 @@ def compute_annual_report(store: EchoStore, year: int) -> dict:
     cached = _ANNUAL_REPORT_CACHE.get(cache_key)
     if cached and (_time.time() - cached[0]) < _ANNUAL_REPORT_TTL:
         return cached[1]
-    disk = _disk_load(f"annual_report_{cache_key}")
+    disk = _disk_load(f"annual_report_v3_{cache_key}")
     if disk and (_time.time() - disk["_ts"]) < _ANNUAL_REPORT_TTL:
         _ANNUAL_REPORT_CACHE[cache_key] = (disk["_ts"], disk["_payload"])
         return disk["_payload"]
@@ -3437,6 +3852,7 @@ def compute_annual_report(store: EchoStore, year: int) -> dict:
     me = store.me or "self"
     contacts = store.contacts()
     sessions = store.sessions()
+    hidden_set = _load_hidden_friends()
 
     # Per-friend aggregates we'll need to derive top-N lists later
     per_friend: dict[str, dict] = {}
@@ -3490,6 +3906,8 @@ def compute_annual_report(store: EchoStore, year: int) -> dict:
                 heat_24x7[dt.weekday() * 24 + dt.hour] += 1
             continue
 
+        if s.username in hidden_set:
+            continue
         try:
             msgs = list(store.messages(s.username, since=year_start, until=year_end, text_only=False))
         except Exception:
@@ -3571,6 +3989,163 @@ def compute_annual_report(store: EchoStore, year: int) -> dict:
             if entry and n > entry["top_count"]:
                 entry["top_count"] = n
                 entry["top_wxid"] = s.username
+
+    # Snapshot pure WeChat annual summary BEFORE fusing Douyin messages
+    wechat_annual = None
+    if total_msgs > 0:
+        wx_ranked = sorted(per_friend.values(), key=lambda a: -a["count"])
+        wx_private_msgs = sum(a["count"] for a in per_friend.values())
+        wx_self_msgs = sum(a["self"] for a in per_friend.values())
+        wx_other_msgs = sum(a["other"] for a in per_friend.values())
+        wx_friends_active = sum(1 for a in per_friend.values() if a["count"] > 0)
+        wechat_annual = {
+            "total_msgs": total_msgs,
+            "private_msgs": wx_private_msgs,
+            "group_msgs": max(0, total_msgs - wx_private_msgs),
+            "self_msgs": wx_self_msgs,
+            "other_msgs": wx_other_msgs,
+            "friends_count": wx_friends_active,
+            "active_days": len(days_active_global),
+            "first_date": min(days_active_global) if days_active_global else None,
+            "last_date": max(days_active_global) if days_active_global else None,
+            "monthly_totals": list(monthly_global),
+            "top_friends": [
+                {
+                    "wxid": a["wxid"],
+                    "name": a["name"],
+                    "count": a["count"],
+                    "self": a["self"],
+                    "other": a["other"],
+                }
+                for a in wx_ranked[:5]
+                if a["count"] > 0
+            ],
+        }
+
+    # Fuse bound Douyin messages into Annual Report under each friend's WeChat name
+    # and simultaneously build exact per-year Douyin annual summary.
+    douyin_annual = None
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import douyin_bridge as _dy
+        name_map_ar = {w: (contacts[w].display() if w in contacts else w) for w in contacts}
+        dy_bound_map = _dy.get_douyin_signals_by_wxid(name_map_ar)
+        dy_year_msgs = 0
+        dy_year_self = 0
+        dy_year_other = 0
+        dy_year_videos = 0
+        dy_year_days: set = set()
+        dy_year_monthly = [0] * 12
+        dy_year_per_friend: list[dict] = []
+        dy_year_topics: Counter = Counter()
+        dy_year_tags: Counter = Counter()
+
+        for wxid_dy, dy_info_ar in dy_bound_map.items():
+            if wxid_dy in hidden_set:
+                continue
+            c_dy = contacts.get(wxid_dy)
+            name_dy = (c_dy.display() if c_dy else wxid_dy) or wxid_dy
+            dy_msgs = _dy.get_douyin_messages_for_wxid(wxid_dy, display_name=name_dy, since=year_start, until=year_end)
+            if not dy_msgs:
+                continue
+            agg = per_friend.get(wxid_dy)
+            if agg is None:
+                agg = init_agg(wxid_dy, name_dy)
+                per_friend[wxid_dy] = agg
+            dy_date_counts: Counter = Counter()
+            f_dy_count = 0
+            f_dy_self = 0
+            f_dy_other = 0
+            f_dy_videos = 0
+            for i, m in enumerate(dy_msgs):
+                ts = m.create_time
+                agg["count"] += 1
+                total_msgs += 1
+                dy_year_msgs += 1
+                f_dy_count += 1
+                dt = _ts_to_dt(ts)
+                month_idx = dt.month - 1
+                agg["monthly"][month_idx] += 1
+                monthly_global[month_idx] += 1
+                dy_year_monthly[month_idx] += 1
+                day_iso = dt.date().isoformat()
+                agg["days"].add(day_iso)
+                days_active_global.add(day_iso)
+                dy_year_days.add(day_iso)
+                heat_24x7[dt.weekday() * 24 + dt.hour] += 1
+                day_entry = daily_global.setdefault(day_iso, {"count": 0, "top_wxid": "", "top_count": 0})
+                day_entry["count"] += 1
+                dy_date_counts[day_iso] += 1
+                is_self_dy = (m.sender_wxid == "self" or m.sender_wxid == me)
+                if is_self_dy:
+                    agg["self"] += 1
+                    dy_year_self += 1
+                    f_dy_self += 1
+                else:
+                    agg["other"] += 1
+                    dy_year_other += 1
+                    f_dy_other += 1
+                txt_dy = str(m.text or "")
+                if txt_dy.startswith("[分享抖音视频]"):
+                    dy_year_videos += 1
+                    f_dy_videos += 1
+                    for _ht in re.findall(r"#([^\s#@\[\]{}()，。！？、]{1,18})", txt_dy):
+                        dy_year_tags[_ht] += 1
+                if dt.hour >= 23 or dt.hour < 4:
+                    agg["midnight"] += 1
+                if agg["first_ts"] == 0 or ts < agg["first_ts"]:
+                    agg["first_ts"] = ts
+                if ts > agg["last_ts"]:
+                    agg["last_ts"] = ts
+                if ts < mid_year:
+                    agg["first_half"] += 1
+                else:
+                    agg["second_half"] += 1
+                if i == 0 or ts - dy_msgs[i - 1].create_time >= SESSION_GAP:
+                    if is_self_dy:
+                        agg["session_starts_self"] += 1
+                        initiative_self_total += 1
+                    else:
+                        agg["session_starts_other"] += 1
+                        initiative_other_total += 1
+            for date_iso, n in dy_date_counts.items():
+                entry = daily_global.get(date_iso)
+                if entry and n > entry["top_count"]:
+                    entry["top_count"] = n
+                    entry["top_wxid"] = wxid_dy
+            dy_year_per_friend.append({
+                "wxid": wxid_dy,
+                "name": name_dy,
+                "count": f_dy_count,
+                "self": f_dy_self,
+                "other": f_dy_other,
+                "videos": f_dy_videos,
+            })
+            if f_dy_videos > 0:
+                for t in ((dy_info_ar.get("video_analysis") or {}).get("topic_breakdown") or []):
+                    dy_year_topics[t["topic"]] += int(t.get("count") or 0)
+                if not dy_year_tags:
+                    for h in ((dy_info_ar.get("video_analysis") or {}).get("top_hashtags") or []):
+                        dy_year_tags[h["tag"]] += int(h.get("count") or 0)
+
+        if dy_year_msgs > 0:
+            dy_year_per_friend.sort(key=lambda x: -x["count"])
+            douyin_annual = {
+                "friends_count": len(dy_year_per_friend),
+                "total_msgs": dy_year_msgs,
+                "self_msgs": dy_year_self,
+                "other_msgs": dy_year_other,
+                "total_videos": dy_year_videos,
+                "active_days": len(dy_year_days),
+                "first_date": min(dy_year_days) if dy_year_days else None,
+                "last_date": max(dy_year_days) if dy_year_days else None,
+                "monthly_totals": dy_year_monthly,
+                "top_friends": dy_year_per_friend[:5],
+                "top_topics": [{"topic": t, "count": c} for t, c in dy_year_topics.most_common(6)],
+                "top_hashtags": [{"tag": t, "count": c} for t, c in dy_year_tags.most_common(8)],
+            }
+    except Exception:
+        douyin_annual = None
 
     # ---------- Derive ranked outputs ----------
     if total_msgs == 0:
@@ -3728,6 +4303,24 @@ def compute_annual_report(store: EchoStore, year: int) -> dict:
     all_lats.sort()
     median_reply_sec = all_lats[len(all_lats) // 2] if all_lats else 0
 
+    # Attach unified tier to top_friends, wechat_summary, and douyin_summary
+    try:
+        g_ar = get_relationship_graph_cached(store, scope="all", top_n=600)
+        tier_by_wxid = {n["id"]: n.get("tier") for n in g_ar.get("nodes", []) if not n.get("is_self")}
+        for tf in top_friends:
+            if tf.get("wxid") in tier_by_wxid:
+                tf["tier"] = tier_by_wxid[tf["wxid"]]
+        if wechat_annual:
+            for tf in wechat_annual.get("top_friends", []):
+                if tf.get("wxid") in tier_by_wxid:
+                    tf["tier"] = tier_by_wxid[tf["wxid"]]
+        if douyin_annual:
+            for tf in douyin_annual.get("top_friends", []):
+                if tf.get("wxid") in tier_by_wxid:
+                    tf["tier"] = tier_by_wxid[tf["wxid"]]
+    except Exception:
+        pass
+
     payload = {
         "year": year,
         "total_messages": total_msgs,
@@ -3737,6 +4330,8 @@ def compute_annual_report(store: EchoStore, year: int) -> dict:
         "last_message_date": max(days_active_global) if days_active_global else None,
         "monthly_totals": monthly_global,
         "top_friends": top_friends,
+        "wechat_summary": wechat_annual,
+        "douyin_summary": douyin_annual,
         "monthly_winners": monthly_winners,
         "peak_day": peak_day,
         "longest_streak": {
@@ -3754,7 +4349,7 @@ def compute_annual_report(store: EchoStore, year: int) -> dict:
     }
 
     _ANNUAL_REPORT_CACHE[cache_key] = (_time.time(), payload)
-    _disk_save(f"annual_report_{cache_key}", payload)
+    _disk_save(f"annual_report_v3_{cache_key}", payload)
     return payload
 
 
@@ -3806,16 +4401,33 @@ def home_summary(store: EchoStore) -> dict:
         return _HOME_CACHE["data"]
 
     sessions = store.sessions()
-    private_sessions = [s for s in sessions if not s.is_group]
+    hidden_set = _load_hidden_friends()
+    private_sessions = [s for s in sessions if not s.is_group and s.username not in hidden_set]
+    name_map_home = {s.username: store.contact(s.username).display() for s in private_sessions}
+    dy_map_home = get_douyin_signals_map(name_map_home)
     scored = []
     for s in private_sessions:
         cnt = fast_message_count(store, s.username)
-        if cnt > 0:
-            scored.append((s, cnt))
+        dy = dy_map_home.get(s.username)
+        dy_cnt = int(dy.get("total_msgs") or 0) if dy else 0
+        tot = cnt + dy_cnt
+        if tot > 0:
+            eff_last = max(s.last_timestamp, int(dy.get("last_ts") or 0) if dy else 0)
+            scored.append((s, tot, eff_last))
     scored.sort(key=lambda x: -x[1])
-    top5 = [friend_card(store, s.username, cnt, s.last_timestamp) for s, cnt in scored[:5]]
+    top5 = [friend_card(store, s.username, cnt, eff_last) for s, cnt, eff_last in scored[:5]]
 
-    monthly = heat_monthly_via_sql(store)
+    monthly = dict(heat_monthly_via_sql(store) or {})
+    # Also fold bound Douyin monthly messages into Home's 12-month heat bar & total
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import douyin_bridge as _dy
+        for wxid_h in dy_map_home:
+            for dm in _dy.get_douyin_messages_for_wxid(wxid_h, display_name=name_map_home.get(wxid_h, "")):
+                ym = _ts_to_dt(dm.create_time).strftime("%Y-%m")
+                monthly[ym] = monthly.get(ym, 0) + 1
+    except Exception:
+        pass
     months_sorted = sorted(monthly.keys())[-12:] if monthly else []
     values = [monthly[m] for m in months_sorted] or [0] * 12
     max_v = max(values) or 1  # guard: empty / all-zero history (fresh / tiny accounts)
@@ -3830,7 +4442,7 @@ def home_summary(store: EchoStore) -> dict:
         peak_idx = trough_idx = 0
 
     total_contacts = len(sessions)
-    total_close = sum(1 for _s, cnt in scored if cnt >= 500)
+    total_close = sum(1 for _s, cnt, _lt in scored if cnt >= 500)
 
     # earliest message ts: per-platform — WeChat scans message_*.db for MIN(create_time);
     # QQStore goes straight to nt_msg.db's c2c_msg_table + group_msg_table.
@@ -3876,6 +4488,10 @@ def home_summary(store: EchoStore) -> dict:
 def all_friends(store: EchoStore, kind: str = "all", q: str = "") -> list[dict]:
     build_msg_index(store)  # warm cache
     sessions = store.sessions()
+    hidden_set = _load_hidden_friends()
+    sessions = [s for s in sessions if s.username not in hidden_set]
+    name_map = {s.username: store.contact(s.username).display() for s in sessions if not s.is_group}
+    dy_map = get_douyin_signals_map(name_map)
     out = []
     q_low = q.lower()
     for s in sessions:
@@ -3884,14 +4500,18 @@ def all_friends(store: EchoStore, kind: str = "all", q: str = "") -> list[dict]:
         if kind == "group" and not s.is_group:
             continue
         cnt = fast_message_count(store, s.username)
-        if cnt == 0:
+        dy = dy_map.get(s.username)
+        dy_cnt = int(dy.get("total_msgs") or 0) if dy else 0
+        total_cnt = cnt + dy_cnt
+        if total_cnt == 0:
             continue
         c = store.contact(s.username)
         if q_low:
             hay = f"{c.display()} {c.alias} {s.username}".lower()
             if q_low not in hay:
                 continue
-        out.append(friend_card(store, s.username, cnt, s.last_timestamp))
+        eff_last = max(s.last_timestamp, int(dy.get("last_ts") or 0) if dy else 0)
+        out.append(friend_card(store, s.username, total_cnt, eff_last))
     out.sort(key=lambda f: -f["count"])
     return out
 
@@ -3943,6 +4563,57 @@ def _friend_detail_with_fresh_ai_report(wxid: str, payload: dict) -> dict:
 
 def friend_detail(store: EchoStore, wxid: str) -> dict:
     """Friend card + full local analysis (used by FriendPage)."""
+    if wxid.startswith("douyin:"):
+        pid = wxid[len("douyin:"):]
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import douyin_bridge as _dy
+        cache = _dy.load_summary_cache()
+        dy = (cache.get("peers") or {}).get(pid) or {}
+        name = str(dy.get("peer_name") or pid)
+        dy_last = int(dy.get("last_ts") or 0)
+        now_ts_u = int(datetime.now(CST).timestamp())
+        d_last = max(0, (now_ts_u - dy_last) // 86400) if dy_last else 9999
+        tinfo = compute_unified_tier(
+            combined_score=0.0,
+            private_msgs=int(dy.get("total_msgs") or 0),
+            days_since_last=d_last,
+            douyin_score=float(dy.get("douyin_score") or 0.0),
+            is_group=False,
+        )
+        return {
+            "id": wxid,
+            "name": name,
+            "count": int(dy.get("total_msgs") or 0),
+            "last": _humanise_last(dy_last) if dy_last else "未知",
+            "tag": "抖音好友",
+            "tagKind": "warm",
+            "hue": _hue_for(name),
+            "glyph": _glyph_for(name),
+            "knew": f"{int(dy.get('active_days') or 0)} 天有互动",
+            "bond": "抖音私信与互发视频",
+            "isGroup": False,
+            "stats": None,
+            "relationship_signals": {
+                "tier": tinfo["tier"],
+                "base_tier": tinfo["base_tier"],
+                "tier_label": tinfo["tier_label"],
+                "days_since_last": tinfo["days_since_last"],
+                "recency_factor": tinfo["recency_factor"],
+                "decayed": tinfo["decayed"],
+                "douyin": dy,
+                "longevity_years": 0,
+                "resurrections_count": 0,
+                "vulnerability": {},
+                "offline_evidence": {},
+                "mutual_care": {},
+                "conflict_recovery": {},
+                "calls": 0,
+                "lifecycle": {},
+                "moments_back": 0,
+                "moments_out": 0,
+                "signature_notes": [],
+            },
+        }
     contact = store.contact(wxid)
     s = local_analysis(store, wxid)
     if s.get("totals", {}).get("messages", 0) == 0:
@@ -3997,10 +4668,51 @@ def friend_detail(store: EchoStore, wxid: str) -> dict:
     }
     # Expose key relationship_signals so OfflineSignalsTable + EdgePanel can render
     # specific evidence ("offline 14 / vuln 3 / 4-year span") instead of empty cells.
+    # Unify tier with 3D Graph (single source of truth + recency decay + Douyin).
     sig_block = s.get("relationship_signals", {}) or {}
+    unified = None
+    dy_info = None
+    if not contact.is_group:
+        try:
+            g = get_relationship_graph_cached(store, scope="all", top_n=600)
+            gnode = next((n for n in g.get("nodes", []) if n.get("id") == wxid), None)
+        except Exception:
+            gnode = None
+        dy_map = get_douyin_signals_map({wxid: name})
+        dy_info = dy_map.get(wxid)
+        if gnode is not None:
+            unified = {
+                "tier": gnode.get("tier"),
+                "base_tier": gnode.get("base_tier", gnode.get("tier")),
+                "tier_label": gnode.get("tier_label") or _TIER_BASE_LABELS.get(gnode.get("tier", "C"), ""),
+                "days_since_last": gnode.get("days_since_last", 0),
+                "recency_factor": gnode.get("recency_factor", 1.0),
+                "decayed": bool(gnode.get("decayed", False)),
+            }
+        else:
+            now_ts_u = int(datetime.now(CST).timestamp())
+            eff_last = max(last_ts, int((dy_info or {}).get("last_ts") or 0))
+            d_last = max(0, (now_ts_u - eff_last) // 86400) if eff_last else 9999
+            m_tot = int(sig_block.get("moments_back", 0)) + int(sig_block.get("moments_out", 0))
+            priv_n = int(s["totals"]["messages"])
+            unified = compute_unified_tier(
+                combined_score=priv_n + m_tot * 30,
+                private_msgs=priv_n,
+                moments_total=m_tot,
+                ngroups=0,
+                days_since_last=d_last,
+                douyin_score=float((dy_info or {}).get("douyin_score") or 0.0),
+                is_group=False,
+            )
+
     sig = {
-        "tier": sig_block.get("tier"),
-        "tier_label": sig_block.get("tier_label"),
+        "tier": (unified["tier"] if unified else sig_block.get("tier")),
+        "base_tier": (unified["base_tier"] if unified else sig_block.get("tier")),
+        "tier_label": (unified["tier_label"] if unified else sig_block.get("tier_label")),
+        "days_since_last": (unified["days_since_last"] if unified else (sig_block.get("recent_activity") or {}).get("days_since_last", 0)),
+        "recency_factor": (unified["recency_factor"] if unified else 1.0),
+        "decayed": (unified["decayed"] if unified else False),
+        "douyin": dy_info,
         "longevity_years": sig_block.get("longevity_years", 0),
         "resurrections_count": len(sig_block.get("resurrections") or []),
         "vulnerability": sig_block.get("vulnerability") or {},
@@ -4013,6 +4725,25 @@ def friend_detail(store: EchoStore, wxid: str) -> dict:
         "moments_out": sig_block.get("moments_out", 0),
         "signature_notes": sig_block.get("signature_notes") or [],
     }
+    # Merge Douyin total messages into card & stats so total count = WeChat + Douyin
+    if dy_info and int(dy_info.get("total_msgs") or 0) > 0:
+        dy_tot = int(dy_info.get("total_msgs") or 0)
+        dy_self = int(dy_info.get("self_msgs") or 0)
+        dy_other = int(dy_info.get("other_msgs") or 0)
+        card["wechat_count"] = card["count"]
+        card["douyin_count"] = dy_tot
+        card["count"] = card["count"] + dy_tot
+        eff_last = max(last_ts, int(dy_info.get("last_ts") or 0))
+        if eff_last > last_ts:
+            card["last"] = _humanise_last(eff_last)
+        stats["totalSelf"] = stats["totalSelf"] + dy_self
+        stats["totalOther"] = stats["totalOther"] + dy_other
+        tot_combined = stats["totalSelf"] + stats["totalOther"]
+        if tot_combined > 0:
+            stats["selfPct"] = round(stats["totalSelf"] / tot_combined * 100)
+        stats["initSelf"] = stats["initSelf"] + int(dy_info.get("init_self") or 0)
+        stats["initOther"] = stats["initOther"] + int(dy_info.get("init_other") or 0)
+
     out = {**card, "stats": stats, "relationship_signals": sig}
     rep = find_ai_report_for(wxid)
     if rep:
@@ -4030,6 +4761,15 @@ def friend_yearbook(store: EchoStore, wxid: str) -> dict:
     contact = store.contact(wxid)
     name = contact.display() or wxid
     msgs = list(store.messages(wxid, text_only=True))
+    # Also merge bound Douyin messages under this WeChat friend's yearbook
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import douyin_bridge as _dy
+        dy_msgs_yb = _dy.get_douyin_messages_for_wxid(wxid, display_name=name)
+        if dy_msgs_yb:
+            msgs = sorted(msgs + dy_msgs_yb, key=lambda x: x.create_time)
+    except Exception:
+        pass
     if not msgs:
         return {"cache_version": YEARBOOK_CACHE_VERSION, "wxid": wxid, "name": name, "years": [], "total_msgs": 0}
 
@@ -4324,23 +5064,57 @@ def friend_yearbook(store: EchoStore, wxid: str) -> dict:
 
 
 def friend_moments(store: EchoStore, wxid: str, n: int = 4) -> list[dict]:
-    """Pick a few representative quote-able messages."""
-    msgs = list(store.messages(wxid, text_only=True))
-    if not msgs:
+    """Pick representative quote-able messages across BOTH WeChat and bound Douyin chats."""
+    wx_msgs = list(store.messages(wxid, text_only=True))
+    contact = store.contact(wxid)
+    name = (contact.display() if contact else wxid) or wxid
+
+    dy_candidates = []
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import douyin_bridge as _dy
+        dy_msgs = _dy.get_douyin_messages_for_wxid(wxid, display_name=name)
+        for m in dy_msgs:
+            txt = (m.text or "").strip()
+            if not txt or txt.startswith("[分享抖音视频]") or txt.startswith("[语音") or txt.startswith("[表情"):
+                continue
+            if 8 <= len(txt) <= 60 and txt not in {"OK", "好", "嗯", "哦"}:
+                dy_candidates.append(m)
+    except Exception:
+        dy_candidates = []
+
+    wx_candidates = [m for m in wx_msgs if 8 <= len(m.text) <= 60 and m.text not in {"OK", "好", "嗯", "哦"}]
+    if not wx_candidates:
+        wx_candidates = wx_msgs
+
+    if not wx_candidates and not dy_candidates:
         return []
-    candidates = [m for m in msgs if 8 <= len(m.text) <= 60 and m.text not in {"OK", "好", "嗯", "哦"}]
-    if not candidates:
-        candidates = msgs
-    step = max(1, len(candidates) // n)
-    picks = candidates[::step][:n]
+
+    def _pick(pool, k):
+        if not pool or k <= 0:
+            return []
+        step = max(1, len(pool) // k)
+        return pool[::step][:k]
+
+    if wx_candidates and dy_candidates:
+        n_dy = max(1, n // 2)
+        n_wx = max(1, n - n_dy)
+        picks_wx = [(m, False) for m in _pick(wx_candidates, n_wx)]
+        picks_dy = [(m, True) for m in _pick(dy_candidates, n_dy)]
+        combined = sorted(picks_wx + picks_dy, key=lambda pair: pair[0].create_time)[:n]
+    elif dy_candidates:
+        combined = [(m, True) for m in _pick(dy_candidates, n)]
+    else:
+        combined = [(m, False) for m in _pick(wx_candidates, n)]
+
     return [
         {
             "date": datetime.fromtimestamp(m.create_time, CST).strftime("%Y·%m·%d"),
-            "from": m.sender_name,            # 稳定显示名 (Message.sender_name 已经处理了 "你" / 群昵称)
-            "from_id": m.sender_wxid,         # 稳定的唯一标识符
-            "text": m.text,
+            "from": m.sender_name,
+            "from_id": m.sender_wxid,
+            "text": (f"[抖音] {m.text}" if is_dy else m.text),
         }
-        for m in picks
+        for m, is_dy in combined
     ]
 
 
@@ -4435,6 +5209,10 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
         if parsed.hostname in self._ALLOWED_TAURI_HOSTS:
             return origin
         if (parsed.scheme, parsed.hostname, parsed.port) in self._ALLOWED_DEV_ORIGINS:
+            return origin
+        # Allow same-origin loopback requests when serving built app/dist on our own port
+        bound_port = int((getattr(self.server, "server_address", None) or ("127.0.0.1", 0))[1])
+        if parsed.scheme == "http" and parsed.hostname in self._ALLOWED_HOST_NAMES and parsed.port == bound_port:
             return origin
         return None
 
@@ -5001,6 +5779,7 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
                     around=qs.get("around", [None])[0], at=at,
                     limit=int(qs.get("limit", [_cv.DEFAULT_LIMIT])[0]),
                     media_index_path=_paths.media_index_path(),
+                    source=(qs.get("source", ["all"])[0] or "all").strip().lower(),
                 )
             except (ValueError, OverflowError) as e:
                 # chat_view bounds every number it binds; OverflowError is a
@@ -5233,7 +6012,7 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
             years = list_available_report_years(self.store)
             return self._send_json({
                 "years": years,
-                "default": years[0] if years else datetime.now(CST).year,
+                "default": years[-1] if years else datetime.now(CST).year,
             })
 
         if path == "/api/home-summary":
@@ -5249,6 +6028,8 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
             _HOME_SUMMARY_CACHE["ts"] = _time.time()
             _disk_save("home_summary", payload)
             return self._send_json(payload)
+        if path == "/api/friends/hidden":
+            return self._send_json({"hidden": _load_hidden_friends_detail()})
         if path == "/api/friends":
             kind = (qs.get("type", ["all"])[0]) or "all"
             q = (qs.get("q", [""])[0]) or ""
@@ -5270,14 +6051,14 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
                     payload = _friend_detail_with_fresh_ai_report(wxid, cached[1])
                     _FRIEND_DETAIL_CACHE[wxid] = (cached[0], payload)
                     return self._send_json(payload)
-                disk = _disk_load(f"friend_{wxid}")
+                disk = _disk_load(f"friend_v2_{wxid}")
                 if disk and (_time.time() - disk["_ts"]) < _CACHE_TTL:
                     payload = _friend_detail_with_fresh_ai_report(wxid, disk["_payload"])
                     _FRIEND_DETAIL_CACHE[wxid] = (disk["_ts"], payload)
                     return self._send_json(payload)
                 payload = _friend_detail_with_fresh_ai_report(wxid, friend_detail(self.store, wxid))
                 _FRIEND_DETAIL_CACHE[wxid] = (_time.time(), payload)
-                _disk_save(f"friend_{wxid}", payload)
+                _disk_save(f"friend_v2_{wxid}", payload)
                 return self._send_json(payload)
             if sub == "moments":
                 return self._send_json(friend_moments(self.store, wxid, n=int(qs.get("n", [4])[0])))
@@ -5424,6 +6205,81 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
                 _CONN_CACHE[wxid] = (_time.time(), payload)
                 _disk_save(f"conn_{wxid}", payload)
                 return self._send_json(payload)
+
+        if path == "/api/douyin/conversations":
+            exporter_dir = _dy.get_douyin_exporter_dir()
+            conv_file = exporter_dir / "data" / "conversations_list.json"
+            if not conv_file.exists():
+                return self._send_json({"ok": True, "discovered_at": 0, "items": []})
+            try:
+                data = json.loads(conv_file.read_text(encoding="utf-8"))
+                return self._send_json({"ok": True, "discovered_at": data.get("discovered_at", 0), "items": data.get("items") or []})
+            except Exception as e:
+                return self._send_json({"ok": False, "error": str(e), "items": []})
+
+        if path == "/api/douyin/sync-status":
+            exporter_profile = _dy.get_douyin_exporter_dir() / "data" / "browser_profile"
+            has_profile = exporter_profile.exists() and any(exporter_profile.iterdir())
+            return self._send_json({"ok": True, "has_profile": has_profile, **_DOUYIN_SYNC_STATE})
+
+        if path == "/api/douyin/status":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
+            _dy.ensure_dirs()
+            cache = _dy.load_summary_cache()
+            overrides = _dy.load_selection()
+            mapping = _dy.load_mapping()
+            rev_map = {str(v): k for k, v in mapping.items()}
+            peers = []
+            for p in (cache.get("peers") or {}).values():
+                pid = str(p.get("peer_id") or "")
+                item = dict(p)
+                item["included"] = _dy.is_peer_included(p, overrides)
+                item["bound_wxid"] = rev_map.get(pid) or rev_map.get(str(p.get("peer_name") or "")) or ""
+                peers.append(item)
+            peers.sort(key=lambda x: (not x.get("included", False), -x.get("douyin_score", 0)))
+            sess_path = _dy.DOUYIN_DIR / "session.json"
+            has_cookie = False
+            if sess_path.exists():
+                try:
+                    has_cookie = bool(json.loads(sess_path.read_text(encoding="utf-8")).get("sessionid"))
+                except Exception:
+                    has_cookie = False
+            inc_peers = [p for p in peers if p.get("included")]
+            return self._send_json({
+                "ok": True,
+                "has_cookie": has_cookie,
+                "peer_count": len(peers),
+                "included_count": len(inc_peers),
+                "total_msgs": sum(p.get("total_msgs", 0) for p in inc_peers),
+                "total_videos": sum(p.get("video_shares_total", 0) for p in inc_peers),
+                "peers": peers[:200],
+                "mapping": mapping,
+                "chats_dir": str(_dy.CHATS_DIR),
+                "updated_at": cache.get("updated_at"),
+            })
+
+        # Serve built frontend static files (app/dist) so desktop app mode needs no Vite dev server
+        if not path.startswith("/api/"):
+            dist_dir = Path(__file__).resolve().parent.parent / "app" / "dist"
+            if dist_dir.exists():
+                import mimetypes as _mt
+                rel = path.lstrip("/") or "index.html"
+                cand = (dist_dir / rel).resolve()
+                if not str(cand).startswith(str(dist_dir.resolve())) or not cand.is_file():
+                    cand = dist_dir / "index.html"
+                if cand.is_file():
+                    ctype, _ = _mt.guess_type(str(cand))
+                    data = cand.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype or "application/octet-stream")
+                    if cand.name == "index.html":
+                        self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
         return self._send_json({"error": "Not found", "path": path}, status=404)
 
     def _post_export_to_dir(self):
@@ -6661,6 +7517,123 @@ class _MurmurAPIHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True, "opened": str(target)})
             except Exception as e:
                 return self._send_json({"ok": False, "error": str(e)})
+
+        if path == "/api/douyin/discover":
+            body = self._read_json_opts()
+            ok, msg = _start_douyin_auto_sync(force_login=bool(body.get("force_login", False)), mode="discover")
+            return self._send_json({"ok": ok, "message": msg, **_DOUYIN_SYNC_STATE}, 200 if ok else 400)
+
+        if path == "/api/douyin/auto-sync":
+            body = self._read_json_opts()
+            names = body.get("selected_names")
+            if not isinstance(names, list):
+                names = None
+            ok, msg = _start_douyin_auto_sync(
+                force_login=bool(body.get("force_login", False)),
+                mode="extract",
+                selected_names=names,
+            )
+            return self._send_json({"ok": ok, "message": msg, **_DOUYIN_SYNC_STATE}, 200 if ok else 400)
+
+        if path == "/api/douyin/cancel":
+            _cancel_douyin_auto_sync()
+            return self._send_json({"ok": True, **_DOUYIN_SYNC_STATE})
+
+        if path == "/api/douyin/open-login":
+            try:
+                # Use OS default browser to open lightweight /chat/ page (avoids spawning
+                # duplicate Edge GPU --app instances that can freeze the desktop compositor).
+                if sys.platform.startswith("win"):
+                    os.startfile("https://www.douyin.com/chat/")  # type: ignore[attr-defined]
+                return self._send_json({"ok": True})
+            except Exception as e:
+                return self._send_json({"ok": False, "error": str(e)})
+
+        if path == "/api/douyin/save-cookie":
+            body = self._read_json_opts()
+            raw_cookie = str(body.get("cookie") or "").strip()
+            if not raw_cookie:
+                return self._send_json({"ok": False, "error": "请粘贴 sessionid 或完整 Cookie"}, 400)
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
+            _dy.ensure_dirs()
+            sid = raw_cookie
+            m = re.search(r"sessionid=([^;\s]+)", raw_cookie)
+            if m:
+                sid = m.group(1)
+            (_dy.DOUYIN_DIR / "session.json").write_text(
+                json.dumps({"sessionid": sid, "raw_cookie": raw_cookie, "saved_at": datetime.now(CST).isoformat()}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return self._send_json({"ok": True, "has_cookie": True})
+
+        if path == "/api/douyin/import":
+            body = self._read_json_opts()
+            src_path = str(body.get("path") or "").strip().strip('"')
+            if not src_path or not Path(src_path).exists():
+                return self._send_json({"ok": False, "error": f"路径不存在：{src_path}"}, 400)
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
+            _dy.ensure_dirs()
+            p_src = Path(src_path)
+            files = [p_src] if p_src.is_file() else [
+                f for f in p_src.rglob("*") if f.is_file() and f.suffix.lower() in (".json", ".jsonl", ".db", ".sqlite")
+            ]
+            copied = 0
+            for f in files:
+                shutil.copy2(f, _dy.CHATS_DIR / f.name)
+                copied += 1
+            summary = _dy.rebuild_summary_cache()
+            _invalidate_douyin_caches()
+            return self._send_json({"ok": True, "copied": copied, "peer_count": summary.get("peer_count", 0)})
+
+        if path == "/api/douyin/select":
+            body = self._read_json_opts()
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
+            preset = body.get("preset")
+            if preset in ("spark_frequent", "all", "none"):
+                _dy.apply_selection_preset(preset)
+            else:
+                pid = str(body.get("peer_id") or "").strip()
+                if not pid:
+                    return self._send_json({"ok": False, "error": "缺少 peer_id"}, 400)
+                _dy.set_peer_included(pid, bool(body.get("included", True)))
+            _invalidate_douyin_caches()
+            return self._send_json({"ok": True})
+
+        if path == "/api/friends/hide":
+            body = self._read_json_opts()
+            wxid = str(body.get("wxid") or "").strip()
+            name = str(body.get("name") or "").strip()
+            if not wxid:
+                return self._send_json({"error": "wxid required"}, 400)
+            if not name:
+                try:
+                    c = self.store.contact(wxid)
+                    name = (c.display() if c else wxid) or wxid
+                except Exception:
+                    name = wxid
+            items = _set_friend_hidden(wxid, True, name)
+            return self._send_json({"ok": True, "hidden": items})
+        if path == "/api/friends/unhide":
+            body = self._read_json_opts()
+            wxid = str(body.get("wxid") or "").strip()
+            if not wxid:
+                return self._send_json({"error": "wxid required"}, 400)
+            items = _set_friend_hidden(wxid, False)
+            return self._send_json({"ok": True, "hidden": items})
+        if path == "/api/douyin/bind":
+            body = self._read_json_opts()
+            wxid = str(body.get("wxid") or "").strip()
+            target = str(body.get("peer_id") or body.get("douyin_target") or "").strip()
+            if not target:
+                return self._send_json({"ok": False, "error": "抖音好友不能为空"}, 400)
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy
+            _dy.bind_peer_to_wxid(target, wxid)
+            _invalidate_douyin_caches()
+            return self._send_json({"ok": True})
 
         return self._send_json({"error": "Not found", "path": path}, status=404)
 
@@ -8026,11 +8999,12 @@ def build_graph_from_raw(store: EchoStore, raw: dict, *,
                     return True
         return False
 
+    hidden_set_g = _load_hidden_friends()
     candidate_wxids: set[str] = set(private_strength.keys())
     if scope == "all":
         for members in group_members.values():
             candidate_wxids.update(members)
-    all_wxids = {w for w in candidate_wxids if keep_wxid(w)}
+    all_wxids = {w for w in candidate_wxids if w not in hidden_set_g and keep_wxid(w)}
 
     # Compute combined "weight" per friend = private + group_activity + moments_interaction
     nodes = []
@@ -8040,6 +9014,11 @@ def build_graph_from_raw(store: EchoStore, raw: dict, *,
         "private_msgs": 0, "group_msgs": 0, "groups": len(group_members),
         "moments_back": 0, "moments_out": 0,
     })
+    # Load optional Douyin chat + shared-video signals mapped to WeChat contacts
+    contacts_name_map = {w: contacts[w].display() for w in all_wxids if w in contacts}
+    douyin_per_friend = get_douyin_signals_map(contacts_name_map)
+    now_ts_graph = float(raw.get("now_ts") or datetime.now(CST).timestamp())
+
     for w in sorted(all_wxids):
         if w == store.me:
             continue
@@ -8050,42 +9029,79 @@ def build_graph_from_raw(store: EchoStore, raw: dict, *,
         sns = sns_per_friend.get(w, {}) if sns_per_friend else {}
         moments_back = (sns.get("they_liked_you", 0) + sns.get("they_commented_you", 0))
         moments_out = (sns.get("you_liked_them", 0) + sns.get("you_commented_them", 0))
+        dy = douyin_per_friend.get(w) or {}
+        dy_score = float(dy.get("douyin_score") or 0.0)
+        dy_msgs = int(dy.get("total_msgs") or 0)
+        dy_videos = int(dy.get("video_shares_total") or 0)
+        dy_vpw = float(dy.get("videos_per_week") or 0.0)
+        dy_last_ts = int(dy.get("last_ts") or 0)
 
-        # Combined cross-context weight — this is the new "true closeness" score
+        # Combined cross-context weight — WeChat + Moments + Douyin
         combined = (
             priv +                     # private chat (strong signal)
             gmsgs * 0.3 +              # group activity (weaker per-msg signal)
             ngroups * 50 +             # being in many shared groups
             moments_back * 30 +        # they engage with your Moments
-            moments_out * 30           # you engage with theirs
+            moments_out * 30 +         # you engage with theirs
+            dy_score                   # Douyin private chat + shared videos
         )
 
-        # Tier from combined score (more nuanced than before)
-        if combined >= 4000 or (priv >= 1500 and (moments_back + moments_out) >= 5):
-            tier = "A"   # 老朋友 / 真朋友
-        elif combined >= 1500 or priv >= 800 or ngroups >= 5:
-            tier = "B"   # 常聊
-        elif combined >= 400 or priv >= 100 or ngroups >= 2:
-            tier = "C"
-        elif combined >= 50 or priv > 0 or ngroups >= 1:
-            tier = "D"
-        else:
-            tier = "E"
+        # Last interaction across WeChat & Douyin for recency decay
+        wx_last_ts = int(session_last_ts.get(w, 0) or 0)
+        eff_last_ts = max(wx_last_ts, dy_last_ts)
+        days_since_last = max(0, int((now_ts_graph - eff_last_ts) // 86400)) if eff_last_ts > 0 else 9999
+
+        tinfo = compute_unified_tier(
+            combined_score=combined - dy_score,
+            private_msgs=priv,
+            moments_total=moments_back + moments_out,
+            ngroups=ngroups,
+            days_since_last=days_since_last,
+            douyin_score=dy_score,
+            is_group=False,
+        )
+        tier = tinfo["tier"]
         size = max(8, min(60, int(combined ** 0.4)))
         nodes.append({
             "id": w, "wxid": w,
             "name": (c.display() if c else w),
-            "is_self": False, "tier": tier, "size": size,
+            "is_self": False,
+            "tier": tier,
+            "base_tier": tinfo["base_tier"],
+            "tier_label": tinfo["tier_label"],
+            "days_since_last": tinfo["days_since_last"],
+            "recency_factor": tinfo["recency_factor"],
+            "decayed": tinfo["decayed"],
+            "douyin_msgs": dy_msgs,
+            "douyin_videos": dy_videos,
+            "douyin_videos_per_week": dy_vpw,
+            "size": size,
             "private_msgs": priv, "group_msgs": gmsgs, "groups": ngroups,
             "moments_back": moments_back, "moments_out": moments_out,
             "combined_score": round(combined),
         })
 
-    # Cap nodes before constructing edges. Edges never influence node scoring, so this
-    # keeps large groups from generating thousands of pairs that the final top-N filter
-    # would throw away anyway.
+    # Keep 3D Graph strictly keyed by WeChat real name (no standalone Douyin nickname nodes;
+    # bound Douyin data is already fused into the WeChat friend node above).
+    # Also deduplicate multiple WeChat accounts sharing the exact same display name
+    # (keep the highest-score primary wxid and merge secondary counts into it).
     self_node = next((n for n in nodes if n.get("is_self")), None)
-    other_nodes = [n for n in nodes if not n.get("is_self")]
+    raw_other = [n for n in nodes if not n.get("is_self")]
+    raw_other.sort(key=lambda n: -n.get("combined_score", 0))
+    dedup_by_name: dict[str, dict] = {}
+    other_nodes = []
+    for n in raw_other:
+        nm_key = str(n.get("name") or "").strip().lower()
+        if nm_key and nm_key in dedup_by_name:
+            primary = dedup_by_name[nm_key]
+            primary["private_msgs"] = int(primary.get("private_msgs", 0)) + int(n.get("private_msgs", 0))
+            primary["group_msgs"] = int(primary.get("group_msgs", 0)) + int(n.get("group_msgs", 0))
+            primary["combined_score"] = int(primary.get("combined_score", 0)) + int(n.get("combined_score", 0))
+            primary["size"] = max(8, min(60, int(max(1, primary["combined_score"]) ** 0.4)))
+            continue
+        if nm_key:
+            dedup_by_name[nm_key] = n
+        other_nodes.append(n)
     other_nodes.sort(key=lambda n: -n.get("combined_score", 0))
     if top_n > 0:
         other_nodes = other_nodes[:top_n]

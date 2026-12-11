@@ -29,6 +29,14 @@ interface BackendNode {
   name: string;
   is_self: boolean;
   tier: string;
+  base_tier?: string;
+  tier_label?: string;
+  days_since_last?: number;
+  recency_factor?: number;
+  decayed?: boolean;
+  douyin_msgs?: number;
+  douyin_videos?: number;
+  douyin_videos_per_week?: number;
   size: number;
   private_msgs: number;
   group_msgs: number;
@@ -175,6 +183,14 @@ function layoutNodes(graph: BackendGraph): GraphData {
     nodes.push({
       id: bn.id, name: bn.name,
       is_self: false, tier: bn.tier,
+      base_tier: bn.base_tier ?? bn.tier,
+      tier_label: bn.tier_label,
+      days_since_last: bn.days_since_last,
+      recency_factor: bn.recency_factor ?? 1,
+      decayed: !!bn.decayed,
+      douyin_msgs: bn.douyin_msgs || 0,
+      douyin_videos: bn.douyin_videos || 0,
+      douyin_videos_per_week: bn.douyin_videos_per_week || 0,
       cluster: bn.cluster ?? null, color: TIER_COLORS[bn.tier] || '#9E9583',
       bridge: !!bn.bridge,
       size: Math.max(8, Math.min(26, bn.size * 0.35)),

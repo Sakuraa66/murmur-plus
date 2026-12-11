@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Avatar } from '../components/Avatar';
 import { FriendCard } from '../components/FriendCard';
+import { FriendContextMenu, type FriendMenuTarget } from '../components/FriendContextMenu';
 import { Postmark } from '../components/Postmark';
 import { Ribbon } from '../components/Ribbon';
 import { Sparkline } from '../components/Sparkline';
@@ -54,7 +55,11 @@ function HomeChromeBar({ onRefresh, refreshing, refreshMsg, onExtractKey, onTogg
   );
 }
 
-function HeroFrame({ summary, onOpen }: { summary: HomeSummary; onOpen: (id: string) => void }) {
+function HeroFrame({ summary, onOpen, onContextFriend }: {
+  summary: HomeSummary;
+  onOpen: (id: string) => void;
+  onContextFriend: (t: FriendMenuTarget) => void;
+}) {
   void usePrivacy();
   return (
     <section className="home-hero et-paper-grain" aria-label="年代记">
@@ -76,7 +81,15 @@ function HeroFrame({ summary, onOpen }: { summary: HomeSummary; onOpen: (id: str
         <ol className="home-top" aria-label="今年最常聊的人">
           {summary.topFriends.map((f, i) => (
             <li key={f.id}>
-              <button type="button" className={cx('home-top__item', i === 0 && 'is-first')} onClick={() => onOpen(f.id)}>
+              <button
+                type="button"
+                className={cx('home-top__item', i === 0 && 'is-first')}
+                onClick={() => onOpen(f.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onContextFriend({ wxid: f.id, name: displayName(f.id, f.name), x: e.clientX, y: e.clientY });
+                }}
+              >
                 <span className="home-top__rank">No.{i + 1}</span>
                 <Avatar friend={f} size={i === 0 ? 64 : 52} ring={i === 0} />
                 <span className="home-top__text">
@@ -252,6 +265,7 @@ export function HomePage({ onOpenFriend, onOpenOnboarding }: Props) {
   const [refreshMsg, setRefreshMsg] = useState('');
   const [extractOpen, setExtractOpen] = useState(false);
   const [taskCenterOpen, setTaskCenterOpen] = useState(false);
+  const [ctxTarget, setCtxTarget] = useState<FriendMenuTarget | null>(null);
   const taskCenter = useTaskCenter();
   const debounceRef = useRef<number | null>(null);
 
@@ -491,7 +505,15 @@ export function HomePage({ onOpenFriend, onOpenOnboarding }: Props) {
     list = (
       <div className={cx('home-grid', loadingFriends && 'is-refreshing')} aria-busy={loadingFriends || undefined}>
         {allFriends.map((f, i) => (
-          <FriendCard key={f.id} friend={f} rank={i + 1} onClick={() => onOpenFriend(f.id)} />
+          <div
+            key={f.id}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setCtxTarget({ wxid: f.id, name: displayName(f.id, f.name), x: e.clientX, y: e.clientY });
+            }}
+          >
+            <FriendCard friend={f} rank={i + 1} onClick={() => onOpenFriend(f.id)} />
+          </div>
         ))}
       </div>
     );
@@ -521,7 +543,7 @@ export function HomePage({ onOpenFriend, onOpenOnboarding }: Props) {
         />
       ) : (
         <>
-          <HeroFrame summary={summary} onOpen={onOpenFriend} />
+          <HeroFrame summary={summary} onOpen={onOpenFriend} onContextFriend={setCtxTarget} />
           <Timeline summary={summary} />
           <FilterBar tab={tab} setTab={setTab} search={search} setSearch={setSearch} count={allFriends.length} />
           {list}
@@ -537,6 +559,12 @@ export function HomePage({ onOpenFriend, onOpenOnboarding }: Props) {
         onSuccess={() => { handleRefresh(); }}
       />
       {taskCenterOpen && <TaskCenterDrawer onClose={() => setTaskCenterOpen(false)} />}
+      <FriendContextMenu
+        target={ctxTarget}
+        onClose={() => setCtxTarget(null)}
+        onOpen={onOpenFriend}
+        onHidden={() => { void handleLiveSynced(); }}
+      />
     </div>
   );
 }

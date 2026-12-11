@@ -16,7 +16,7 @@ import type { FormEvent } from 'react';
 import { errorCode, getChatPage, mediaUrl } from '../data/api';
 import type { ChatPageInfo, ChatPageMessage } from '../data/api';
 import { lookupError } from '../data/errorCatalog';
-import { Button, Chip, Dialog, EmptyState, ErrorState, Skeleton, cx } from '../ui';
+import { Button, Chip, Dialog, EmptyState, ErrorState, SegmentedControl, Skeleton, cx } from '../ui';
 import { IconClose, IconPlay, IconRefresh } from '../ui/icons';
 import { PageHeader } from '../shell/PageHeader';
 import { displayName, maskText } from '../utils/privacy';
@@ -77,6 +77,7 @@ export function ChatPage({ chatId, query, navigate }: ChatPageProps) {
   const narrow = useNarrow();
   const [jumpOpen, setJumpOpen] = useState(false);
   const [tones, setTones] = useState<Tones>({});
+  const [sourceTab, setSourceTab] = useState<'wechat' | 'douyin'>('wechat');
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
@@ -84,7 +85,8 @@ export function ChatPage({ chatId, query, navigate }: ChatPageProps) {
   const reqRef = useRef(0);   // bumped by every full (re)load; late page responses are dropped
   const intentRef = useRef<ScrollIntent | null>(null);
 
-  const load = useCallback(async (opts: { around?: string; at?: string } = {}) => {
+  const load = useCallback(async (opts: { around?: string; at?: string; source?: 'wechat' | 'douyin' } = {}) => {
+    const activeSource = opts.source ?? sourceTab;
     const req = ++reqRef.current;
     setPhase('loading');
     setError(null);
@@ -92,7 +94,7 @@ export function ChatPage({ chatId, query, navigate }: ChatPageProps) {
     setOlder('idle');
     setNewer('idle');
     try {
-      const r = await getChatPage(chatId, { around: opts.around, at: opts.at, limit: FIRST_PAGE });
+      const r = await getChatPage(chatId, { around: opts.around, at: opts.at, limit: FIRST_PAGE, source: activeSource });
       if (req !== reqRef.current) return;
       if (r.chat) setInfo(r.chat);
       setMsgs(r.messages);
@@ -117,18 +119,22 @@ export function ChatPage({ chatId, query, navigate }: ChatPageProps) {
       setError(e);
       setPhase('error');
     }
+  }, [chatId, sourceTab]);
+
+  useEffect(() => {
+    setSourceTab('wechat');
   }, [chatId]);
 
   useEffect(() => {
-    void load({ around: startCursor, at: startDay });
-  }, [load, startCursor, startDay]);
+    void load({ around: startCursor, at: startDay, source: sourceTab });
+  }, [load, startCursor, startDay, sourceTab]);
 
   const loadOlder = useCallback(async () => {
     if (phase !== 'ready' || !hasBefore || older === 'loading' || !msgs.length) return;
     const req = reqRef.current;
     setOlder('loading');
     try {
-      const r = await getChatPage(chatId, { before: msgs[0].id, limit: PAGE });
+      const r = await getChatPage(chatId, { before: msgs[0].id, limit: PAGE, source: sourceTab });
       if (req !== reqRef.current) return;
       const el = scrollRef.current;
       // Measured when the page arrives (the user may have scrolled meanwhile).
@@ -140,14 +146,14 @@ export function ChatPage({ chatId, query, navigate }: ChatPageProps) {
     } catch {
       if (req === reqRef.current) setOlder('error');
     }
-  }, [chatId, phase, hasBefore, older, msgs]);
+  }, [chatId, phase, hasBefore, older, msgs, sourceTab]);
 
   const loadNewer = useCallback(async () => {
     if (phase !== 'ready' || !hasAfter || newer === 'loading' || !msgs.length) return;
     const req = reqRef.current;
     setNewer('loading');
     try {
-      const r = await getChatPage(chatId, { after: msgs[msgs.length - 1].id, limit: PAGE });
+      const r = await getChatPage(chatId, { after: msgs[msgs.length - 1].id, limit: PAGE, source: sourceTab });
       if (req !== reqRef.current) return;
       setMsgs(prev => [...prev, ...r.messages]);
       setTones(t => withTones(t, r.messages));
@@ -156,7 +162,7 @@ export function ChatPage({ chatId, query, navigate }: ChatPageProps) {
     } catch {
       if (req === reqRef.current) setNewer('error');
     }
-  }, [chatId, phase, hasAfter, newer, msgs]);
+  }, [chatId, phase, hasAfter, newer, msgs, sourceTab]);
 
   // Apply the pending scroll position right after the DOM changes.
   useLayoutEffect(() => {
@@ -261,6 +267,18 @@ export function ChatPage({ chatId, query, navigate }: ChatPageProps) {
       title={!info ? '聊天' : info.is_group || narrow ? name : `和 ${name} 的聊天`}
       subtitle={subtitle}
     >
+      {!!info?.douyin_count && info.douyin_count > 0 && (
+        <SegmentedControl
+          label="聊天来源"
+          size="sm"
+          value={sourceTab}
+          onChange={(v) => setSourceTab(v as 'wechat' | 'douyin')}
+          options={[
+            { value: 'wechat', label: `💬 微信${info.wechat_count != null ? ` (${info.wechat_count.toLocaleString()})` : ''}` },
+            { value: 'douyin', label: `🎵 抖音 (${info.douyin_count.toLocaleString()})` },
+          ]}
+        />
+      )}
       {canJump && !narrow && jumpForm}
       {canJump && narrow && (
         <button
@@ -392,7 +410,10 @@ function useNarrow(): boolean {
 }
 
 function describeChat(info: ChatPageInfo): string {
-  const parts = [info.is_group ? '群聊' : '私聊', `${info.count.toLocaleString()} 条消息`];
+  const countStr = info.douyin_count
+    ? `${info.count.toLocaleString()} 条消息（含抖音 ${info.douyin_count.toLocaleString()}）`
+    : `${info.count.toLocaleString()} 条消息`;
+  const parts = [info.is_group ? '群聊' : '私聊', countStr];
   if (info.first_ts != null && info.last_ts != null) {
     const a = dayFromTs(info.first_ts).slice(0, 7).replace('-', '.');
     const b = dayFromTs(info.last_ts).slice(0, 7).replace('-', '.');
@@ -439,7 +460,8 @@ const MessageList = memo(function MessageList({ msgs, isGroup, tones, target, ta
     } else {
       // Time shows after a pause (like WeChat), not on every change of speaker.
       const showTime = newDay || !prev || m.ts - prev.ts > GROUP_GAP_S;
-      const startsGroup = showTime || !prev || isSystem(prev) || prev.from_id !== m.from_id;
+      const sourceChanged = !prev || (prev.source || 'wechat') !== (m.source || 'wechat');
+      const startsGroup = showTime || !prev || isSystem(prev) || prev.from_id !== m.from_id || sourceChanged;
       rows.push(
         <MessageRow
           key={m.id}
@@ -483,6 +505,7 @@ function MessageRow({ m, isGroup, tone, startsGroup, showTime, flag, terms, onPr
   terms: string[]; onPreview: (m: ChatPageMessage) => void;
 }) {
   const self = m.from_id === 'self';
+  const isDouyin = m.source === 'douyin';
   const name = displayName(m.from_id, m.from);
   const showAvatar = isGroup && !self;
   const media = m.media && m.media.url ? m.media : null;
@@ -498,9 +521,23 @@ function MessageRow({ m, isGroup, tone, startsGroup, showTime, flag, terms, onPr
         </div>
       )}
       <div className="chat-msg__col">
-        {startsGroup && (showAvatar || showTime) && (
+        {startsGroup && (showAvatar || showTime || isDouyin) && (
           <div className="chat-msg__meta">
             {showAvatar && <span className="chat-msg__name">{name}</span>}
+            {isDouyin && (
+              <span
+                style={{
+                  fontSize: 10.5,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: 'var(--accent-soft)',
+                  color: 'var(--accent-text)',
+                  fontWeight: 600,
+                }}
+              >
+                🎵 抖音
+              </span>
+            )}
             {showTime && <time dateTime={m.time}>{clockOf(m.time)}</time>}
           </div>
         )}
