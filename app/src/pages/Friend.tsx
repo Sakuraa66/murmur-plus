@@ -183,11 +183,13 @@ function SignalsEvidenceCard({ friend }: { friend: Friend & { relationship_signa
   }
   const dy = sig.douyin;
   const hasDouyin = !!(dy && (dy.total_msgs > 0 || dy.video_shares_total > 0));
+  const dyVulnTotal = dy?.vulnerability?.total ?? ((dy?.vulnerability?.self_disclose_count || 0) + (dy?.vulnerability?.other_disclose_count || 0));
   const dyCells: Array<[string, any, string]> = hasDouyin ? [
     ['抖音私信', dy.total_msgs, '条'],
     ['互发视频', dy.video_shares_total, '个'],
     ['你发 / 他发视频', `${dy.video_shares_self || 0}/${dy.video_shares_other || 0}`, ''],
     ['周均互发视频', dy.videos_per_week, '个/周'],
+    ['抖音脆弱表达', dyVulnTotal, '条'],
     ['最长连续火花', dy.max_streak_days || 0, '天'],
     ['抖音最活跃', dy.busiest_hour_label || '—', ''],
     ['抖音深夜占比', dy.late_night_pct ?? 0, '%'],

@@ -2419,6 +2419,15 @@ def format_report_markdown(a: dict) -> str:
             out.append("- **样例**：")
             for ex in vuln["examples"][:2]:
                 out.append(f"  - `[{ex['date']}]` {ex['from']}: {ex['text'][:80]}")
+        dy_vuln = (sig.get("douyin") or {}).get("vulnerability") or {}
+        if (dy_vuln.get("total") or 0) > 0:
+            out.append(
+                f"- **抖音脆弱表达**: 共 {dy_vuln.get('total', 0)} 次"
+                f"（你 {dy_vuln.get('self_disclose_count', 0)} 次 / 对方 {dy_vuln.get('other_disclose_count', 0)} 次）"
+            )
+            for ex in (dy_vuln.get("examples") or [])[:3]:
+                who_dv = "你" if ex.get("from_self") else a.get("name", "对方")
+                out.append(f"  - `[{ex.get('date', '')}]` {who_dv}: {str(ex.get('text', ''))[:80]}")
         out.append("")
 
         care = sig.get("mutual_care", {})
@@ -2975,6 +2984,49 @@ def build_analysis_pack(store: EchoStore, username: str, sample_n: int = 80,
             )
             for ev in non_text_events:
                 parts.append(f"- `[{ev['date']}]` **{ev['from']}**: {ev['text'] or '[' + ev['type'] + ']'}")
+
+        # === Douyin chat history & vulnerability samples (when bound to this friend) ===
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy_ai
+            dy_msgs_ai = _dy_ai.get_douyin_messages_for_wxid(username, display_name=name)
+            if dy_msgs_ai:
+                dy_sig_ai = (a.get("relationship_signals") or {}).get("douyin") or {}
+                parts.append("\n---\n")
+                parts.append(f"## 抖音聊天记录与互发视频样本（共 {len(dy_msgs_ai)} 条）\n")
+                parts.append(
+                    "> 以下为与该好友已绑定的抖音私信记录（包含文字、语音转文字与互发视频），"
+                    "请结合上方微信聊天记录一起综合分析你们的真实关系与互动模式。\n"
+                )
+                dy_v = dy_sig_ai.get("vulnerability") or {}
+                if (dy_v.get("total") or 0) > 0:
+                    parts.append(
+                        f"- **抖音脆弱表达**: 共 {dy_v.get('total', 0)} 次"
+                        f"（你 {dy_v.get('self_disclose_count', 0)} 次 / 对方 {dy_v.get('other_disclose_count', 0)} 次）"
+                    )
+                    for vex in (dy_v.get("examples") or [])[:4]:
+                        who_v = "你" if vex.get("from_self") else name
+                        parts.append(f"  - `[{vex.get('date', '')}]` **{who_v}**: {vex.get('text', '')}")
+                # Sample Douyin messages across time: head 15 + middle 30 + tail 35 (prioritize non-empty text/voice/video)
+                dy_text_msgs = [m for m in dy_msgs_ai if (m.text or "").strip()]
+                if dy_text_msgs:
+                    n_dy = len(dy_text_msgs)
+                    if n_dy <= 80:
+                        dy_picked = dy_text_msgs
+                    else:
+                        d_head = dy_text_msgs[:15]
+                        d_tail = dy_text_msgs[-35:]
+                        d_mid_pool = dy_text_msgs[15:-35]
+                        d_step = max(1, len(d_mid_pool) // 30)
+                        d_mid = d_mid_pool[::d_step][:30]
+                        dy_picked = d_head + d_mid + d_tail
+                    parts.append(f"\n### 抖音抽样对话（{len(dy_picked)} 条，按时间分布）\n")
+                    for dm in dy_picked:
+                        who_d = "你" if dm.sender_wxid == "self" else name
+                        dt_s = datetime.fromtimestamp(dm.create_time, CST).strftime("%Y-%m-%d %H:%M") if dm.create_time else "?"
+                        parts.append(f"- `[{dt_s}]` **{who_d}**: {str(dm.text or '')[:180]}")
+        except Exception:
+            pass
 
     # === Cross-scene context: this person's behavior in shared groups ===
     if include_group_context and not a["is_group"]:
@@ -8386,6 +8438,23 @@ def build_friend_identity_pack(store: EchoStore, wxid: str, sample_n: int = 80) 
         who = "你" if m.sender_wxid == "self" else m.sender_name
         date = datetime.fromtimestamp(m.create_time, CST).strftime("%Y-%m-%d")
         parts.append(f"- `[{date}]` **{who}**: {m.text[:160]}")
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import douyin_bridge as _dy_id
+        dy_id_msgs = [m for m in _dy_id.get_douyin_messages_for_wxid(wxid, display_name=name) if (m.text or "").strip()]
+        if dy_id_msgs:
+            parts.append(f"\n## 抖音抽样对话（共 {len(dy_id_msgs)} 条，抽样展示）\n")
+            if len(dy_id_msgs) <= 40:
+                dy_id_pick = dy_id_msgs
+            else:
+                step_id = max(1, (len(dy_id_msgs) - 25) // 15)
+                dy_id_pick = dy_id_msgs[:10] + dy_id_msgs[10:-15:step_id][:15] + dy_id_msgs[-15:]
+            for dm in dy_id_pick:
+                who_d = "你" if dm.sender_wxid == "self" else name
+                date_d = datetime.fromtimestamp(dm.create_time, CST).strftime("%Y-%m-%d") if dm.create_time else "?"
+                parts.append(f"- `[{date_d}]` **{who_d}**: {str(dm.text or '')[:160]}")
+    except Exception:
+        pass
     parts.append("\n---\n")
     parts.append("## 任务：从上面的对话推断这个人的基本身份\n")
     parts.append("```")
@@ -8485,6 +8554,49 @@ def build_pair_inference_pack(store: EchoStore, wxid_a: str, wxid_b: str,
             parts.append(f"\n**非文本互动样本**（{len(non_text_events)} 条）：")
             for ev in non_text_events:
                 parts.append(f"- `[{ev['date']}]` **{ev['from']}**: {ev['text'] or '[' + ev['type'] + ']'}")
+
+        # === Douyin chat history & vulnerability samples (when bound to this friend) ===
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import douyin_bridge as _dy_ai
+            dy_msgs_ai = _dy_ai.get_douyin_messages_for_wxid(username, display_name=name)
+            if dy_msgs_ai:
+                dy_sig_ai = (a.get("relationship_signals") or {}).get("douyin") or {}
+                parts.append("\n---\n")
+                parts.append(f"## 抖音聊天记录与互发视频样本（共 {len(dy_msgs_ai)} 条）\n")
+                parts.append(
+                    "> 以下为与该好友已绑定的抖音私信记录（包含文字、语音转文字与互发视频），"
+                    "请结合上方微信聊天记录一起综合分析你们的真实关系与互动模式。\n"
+                )
+                dy_v = dy_sig_ai.get("vulnerability") or {}
+                if (dy_v.get("total") or 0) > 0:
+                    parts.append(
+                        f"- **抖音脆弱表达**: 共 {dy_v.get('total', 0)} 次"
+                        f"（你 {dy_v.get('self_disclose_count', 0)} 次 / 对方 {dy_v.get('other_disclose_count', 0)} 次）"
+                    )
+                    for vex in (dy_v.get("examples") or [])[:4]:
+                        who_v = "你" if vex.get("from_self") else name
+                        parts.append(f"  - `[{vex.get('date', '')}]` **{who_v}**: {vex.get('text', '')}")
+                # Sample Douyin messages across time: head 15 + middle 30 + tail 35 (prioritize non-empty text/voice/video)
+                dy_text_msgs = [m for m in dy_msgs_ai if (m.text or "").strip()]
+                if dy_text_msgs:
+                    n_dy = len(dy_text_msgs)
+                    if n_dy <= 80:
+                        dy_picked = dy_text_msgs
+                    else:
+                        d_head = dy_text_msgs[:15]
+                        d_tail = dy_text_msgs[-35:]
+                        d_mid_pool = dy_text_msgs[15:-35]
+                        d_step = max(1, len(d_mid_pool) // 30)
+                        d_mid = d_mid_pool[::d_step][:30]
+                        dy_picked = d_head + d_mid + d_tail
+                    parts.append(f"\n### 抖音抽样对话（{len(dy_picked)} 条，按时间分布）\n")
+                    for dm in dy_picked:
+                        who_d = "你" if dm.sender_wxid == "self" else name
+                        dt_s = datetime.fromtimestamp(dm.create_time, CST).strftime("%Y-%m-%d %H:%M") if dm.create_time else "?"
+                        parts.append(f"- `[{dt_s}]` **{who_d}**: {str(dm.text or '')[:180]}")
+        except Exception:
+            pass
         parts.append("")
 
     # === Group co-presence: actual A↔B interactions in shared groups ===

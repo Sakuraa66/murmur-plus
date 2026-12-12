@@ -60,6 +60,12 @@ CHAT_STOPWORDS = {
     "语音", "图片", "视频", "分享", "表情", "动画", "转发", "转文字", "语音转",
 }
 
+VULN_KEYWORDS = [
+    "累", "烦", "难受", "想死", "抑郁", "裸辞", "分手", "出问题", "崩溃", "哭",
+    "医院", "病了", "没钱", "吵架", "失眠", "压力", "焦虑", "怕", "伤心",
+    "孤独", "无助", "后悔", "心里", "说实话", "真的不行", "熬夜", "受不了",
+]
+
 VIDEO_TOPIC_RULES: list[tuple[str, list[str]]] = [
     ("搞笑/整活", ["搞笑", "抽象", "笑死", "离谱", "整活", "沙雕", "段子", "喜剧", "幽默", "反转", "梗", "鬼畜", "发疯", "哈哈", "小品"]),
     ("情感/恋爱", ["恋爱", "情侣", "暗恋", "前任", "喜欢", "心动", "男友", "女友", "对象", "表白", "长发男", "帅哥", "美女", "脱单", "情感", "暧昧", "幸福"]),
@@ -344,6 +350,9 @@ def rebuild_summary_cache() -> dict:
                     "video_topics": Counter(),
                     "video_authors": Counter(),
                     "recent_videos": [],
+                    "vuln_self": 0,
+                    "vuln_other": 0,
+                    "vuln_examples": [],
                     "_seen_ids": set(),
                 },
             )
@@ -416,12 +425,23 @@ def rebuild_summary_cache() -> dict:
                         "comment": vcomment[:48],
                     })
                 else:
-                    # Extract chat text keywords (skip pure bracket placeholders)
+                    # Extract chat text keywords & vulnerability disclosures (skip pure bracket placeholders)
                     clean_txt = BRACKET_TAG_RE.sub(" ", raw_text).strip()
                     if clean_txt and not VIDEO_URL_RE.search(clean_txt):
                         for w in ZH_WORD_RE.findall(clean_txt):
                             if w not in CHAT_STOPWORDS and len(set(w)) > 1:
                                 entry["chat_words"][w] += 1
+                        if any(kw in clean_txt for kw in VULN_KEYWORDS):
+                            if is_self:
+                                entry["vuln_self"] += 1
+                            else:
+                                entry["vuln_other"] += 1
+                            if len(clean_txt) >= 4 and len(entry["vuln_examples"]) < 6:
+                                entry["vuln_examples"].append({
+                                    "date": datetime.fromtimestamp(ts, CST).strftime("%Y-%m-%d") if ts else "",
+                                    "from_self": is_self,
+                                    "text": clean_txt[:120],
+                                })
 
     now_ts = int(time.time())
     final_peers: dict[str, dict[str, Any]] = {}
@@ -484,6 +504,9 @@ def rebuild_summary_cache() -> dict:
             content_notes.append(f"抖音聊天高频词：{w_str}")
         if late_night_pct >= 20:
             content_notes.append(f"抖音深夜（23—5 时）互动占比 {late_night_pct}%，最活跃时段 {busiest_hour_label}")
+        dy_vuln_total = e["vuln_self"] + e["vuln_other"]
+        if dy_vuln_total >= 5:
+            content_notes.append(f"抖音私信中扫描出 {dy_vuln_total} 次脆弱表达（你 {e['vuln_self']} 次 / 对方 {e['vuln_other']} 次）")
 
         final_peers[pkey] = {
             "peer_id": pkey,
@@ -512,6 +535,12 @@ def rebuild_summary_cache() -> dict:
             "days_since_last": max(0, (now_ts - last_ts) // 86400) if last_ts else 9999,
             "douyin_score": douyin_score,
             "top_chat_words": top_chat_words,
+            "vulnerability": {
+                "self_disclose_count": e["vuln_self"],
+                "other_disclose_count": e["vuln_other"],
+                "total": dy_vuln_total,
+                "examples": e["vuln_examples"],
+            },
             "video_analysis": {
                 "topic_breakdown": topic_breakdown,
                 "top_hashtags": top_hashtags,
